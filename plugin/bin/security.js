@@ -572,24 +572,60 @@ const BLOCKED_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube', '.docker'])
 
 function blockedSystemDirs() {
   const home = os.homedir();
-  const list = [
-    process.env.SystemRoot || 'C:\\Windows',
-    process.env.WINDIR || 'C:\\Windows',
-    process.env.ProgramData || 'C:\\ProgramData',
-    process.env.ProgramFiles || 'C:\\Program Files',
-    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
-    'C:\\$Recycle.Bin',
-    'C:\\System Volume Information',
+  const list = IS_WIN
+    ? [
+        process.env.SystemRoot || 'C:\\Windows',
+        process.env.WINDIR || 'C:\\Windows',
+        process.env.ProgramData || 'C:\\ProgramData',
+        process.env.ProgramFiles || 'C:\\Program Files',
+        process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+        'C:\\$Recycle.Bin',
+        'C:\\System Volume Information',
+        path.join(home, 'AppData', 'Roaming', 'Microsoft', 'Protect'),
+        path.join(home, 'AppData', 'Roaming', 'Microsoft', 'Credentials'),
+      ]
+    : ['/etc', '/proc', '/sys', '/dev', '/root', '/boot'];
+  list.push(
     path.join(home, '.ssh'),
     path.join(home, '.gnupg'),
     path.join(home, '.aws'),
     path.join(home, '.kube'),
     path.join(home, '.gemini', 'antigravity', 'daemon'),
-    path.join(home, 'AppData', 'Roaming', 'Microsoft', 'Protect'),
-    path.join(home, 'AppData', 'Roaming', 'Microsoft', 'Credentials'),
-  ];
-  if (!IS_WIN) list.push('/etc', '/proc', '/sys', '/dev');
+  );
   return list.filter(Boolean).map(p => normCmpPath(resolveRealPath(p)));
+}
+
+function userCommonDirs(home) {
+  const dirs = [
+    path.join(home, 'Downloads'),
+    path.join(home, 'Desktop'),
+    path.join(home, 'Documents'),
+  ];
+  if (!IS_WIN) {
+    dirs.push(
+      path.join(home, '下载'),
+      path.join(home, '桌面'),
+      path.join(home, '文档'),
+    );
+    try {
+      const xdgFile = path.join(home, '.config', 'user-dirs.dirs');
+      if (fs.existsSync(xdgFile)) {
+        const homeNorm = normCmpPath(resolveRealPath(home));
+        const text = fs.readFileSync(xdgFile, 'utf8');
+        for (const line of text.split(/\r?\n/)) {
+          const m = /^\s*XDG_(DOWNLOAD|DESKTOP|DOCUMENTS)_DIR\s*=\s*"?([^"\r\n]+)"?\s*$/.exec(line);
+          if (!m) continue;
+          let dir = m[2].trim();
+          if (dir === '$HOME') continue;
+          if (dir.startsWith('$HOME/')) dir = path.join(home, dir.slice(6));
+          if (!path.isAbsolute(dir)) continue;
+          const dirNorm = normCmpPath(resolveRealPath(dir));
+          if (dirNorm && dirNorm !== homeNorm && !isDriveOrFsRoot(dirNorm)) dirs.push(dir);
+        }
+      }
+    } catch {}
+  }
+  return dirs;
 }
 
 function isSafeServePath(absPath, cfg, extraRoots) {
@@ -622,10 +658,11 @@ function isSafeServePath(absPath, cfg, extraRoots) {
     if (isUnderDir(targetNorm, blocked)) return false;
   }
 
-  // 3) 白名单根目录：项目/会话工作区 + antigravity 根目录 + 配置 allowedRoots
+  // 3) 白名单根目录：项目/会话工作区 + antigravity 根目录 + 常用用户下载/桌面/文档目录 + 配置 allowedRoots
   const home = os.homedir();
   const implicitRoots = [
     path.join(home, '.gemini', 'antigravity'),
+    ...userCommonDirs(home),
     ...extraList,
   ];
   const cfgRoots = (cfg && cfg.security && Array.isArray(cfg.security.allowedRoots)) ? cfg.security.allowedRoots : [];

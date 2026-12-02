@@ -2282,14 +2282,17 @@ function textOf(v, max = 4000) {
 // ─── 反重力活动步骤的几个小工具：把 file:// URI、JSON 字符串、unified diff 摊成前端能显示的文本 ───
 
 function uriToPath(uri) {
-  const s = String(uri || '');
-  // 反重力的 media.uri / viewFile 里既可能是 file:// URI，也可能直接是 C:/… 这样的本地路径
+  const s = String(uri || '').trim();
+  if (!s) return '';
+  // 反重力的 media.uri / viewFile 里既可能是 file:// URI，也可能直接是本地绝对路径（Windows C:/… 或 POSIX /…）
   if (/^[a-zA-Z]:[\\/]/.test(s)) return s.replace(/\//g, path.sep);
   if (/^\\\\/.test(s)) return s;
+  if (process.platform !== 'win32' && /^\/(?!\/)/.test(s)) return path.normalize(s);
   if (!/^file:\/\//i.test(s)) return '';
-  let p = s.replace(/^file:\/\//i, '');
+  let p = s.replace(/^file:\/\/(?:localhost)?/i, '');
   if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);        // /C:/x → C:/x
   try { p = decodeURIComponent(p); } catch { /* 保留原样 */ }
+  if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);        // /d%3A/x 解码后 → /d:/x → d:/x
   return p.replace(/\//g, path.sep);
 }
 
@@ -4676,7 +4679,7 @@ async function handle(req, res, cfg) {
       return send(res, 200, await resolveFileReference(cfg, body));
     }
     const fm = /^\/api\/sessions\/([^/]+)\/files\/([0-9a-f]{64})$/i.exec(route);
-    if (fm && req.method === 'GET') return serveFileRef(res, cfg, fm[1], fm[2]);
+    if (fm && (req.method === 'GET' || req.method === 'HEAD')) return serveFileRef(res, cfg, fm[1], fm[2]);
     if (route === '/remote/action' && req.method === 'POST') {
       if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
       let body;
@@ -4773,7 +4776,7 @@ const FILE_MIME = {
   // 二进制/工程包：反重力桌面里这些也会渲染成可点的文件，手机端同样给下载链接
   '.pkgx': 'application/octet-stream', '.pkg': 'application/octet-stream',
   '.bin': 'application/octet-stream', '.so': 'application/octet-stream',
-  '.apk': 'application/vnd.android.package-archive', '.zip': 'application/zip',
+  '.apk': 'application/vnd.android.package-archive', '.hap': 'application/octet-stream', '.zip': 'application/zip',
   '.7z': 'application/x-7z-compressed', '.tar': 'application/x-tar',
   '.gz': 'application/gzip', '.iso': 'application/octet-stream',
   '.exe': 'application/vnd.microsoft.portable-executable',
@@ -4894,13 +4897,18 @@ function fileMeta(abs) {
     downloadUrl: '', // 由调用方按 threadId 填
   };
 }
-// reference 可能是绝对路径、file:// URI，或相对会话 cwd 的路径
+// reference 可能是绝对路径（Windows 盘符/UNC、POSIX /…、~/…）、file:// URI，或相对会话 cwd 的路径
 function resolveReference(reference, cwd) {
   let p = String(reference || '').trim();
   if (!p) return '';
   if (/^[a-zA-Z]:[\\/]/.test(p)) return p.replace(/\//g, path.sep);
   if (/^\\\\/.test(p)) return p;
-  if (/^file:\/\//i.test(p)) { p = uriToPath(p); if (p) return p; }
+  if (/^file:\/\//i.test(p)) {
+    p = uriToPath(p);
+    return p ? path.normalize(p) : '';
+  }
+  if (/^~[\\/]/.test(p)) return path.normalize(path.join(os.homedir(), p.slice(2)));
+  if (process.platform !== 'win32' && /^\/(?!\/)/.test(p)) return path.normalize(p);
   if (!cwd) return '';
   const base = /^[a-zA-Z]:[\\/]/.test(cwd) ? cwd.replace(/\//g, path.sep) : cwd;
   const abs = path.isAbsolute(p) ? p : path.join(base, p);
@@ -4989,9 +4997,10 @@ async function serveFileRef(res, cfg, threadId, hash) {
     });
     return res.end();
   }
+  const asciiFallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
   const head = {
     'content-type': mime,
-    'content-disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(name)}`,
+    'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(name)}`,
     'accept-ranges': 'bytes',
     'cache-control': cacheCtrl,
     etag,
@@ -5016,7 +5025,7 @@ async function serveFileRef(res, cfg, threadId, hash) {
   const headers = { ...head, 'content-length': String(end - start + 1) };
   if (code === 206) headers['content-range'] = `bytes ${start}-${end}/${st.size}`;
   res.writeHead(code, headers);
-  if (!st.size) return res.end();
+  if (!st.size || (res.req && res.req.method === 'HEAD')) return res.end();
   const stream = fs.createReadStream(abs, { start, end });
   stream.on('error', e => { log(`文件下发失败 ${name}：${e.message}`); try { res.destroy(); } catch {} });
   res.on('close', () => { try { stream.destroy(); } catch {} });
@@ -6140,6 +6149,11 @@ module.exports = {
   // 性能优化导出（供单测与复用）
   photoAttachment,
   storeMedia,
+  uriToPath,
+  resolveReference,
+  collectFileRoots,
+  resolveFilesBatchV2,
+  resolveFileReference,
   serveFileRef,
   fileStore,
   fileHash,
