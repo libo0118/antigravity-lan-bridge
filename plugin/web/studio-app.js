@@ -100,6 +100,7 @@
       completing: false,
     },
     pendingDeepThread: '',
+    restoringThreadId: '',
     token: '',
     csrfToken: '',
     theme: 'light',
@@ -254,6 +255,84 @@
   }
   function lsDel(key) {
     try { localStorage.removeItem(key); } catch {}
+  }
+
+  const VALID_THREAD_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+  function normalizeThreadId(id) {
+    const s = String(id == null ? '' : id).trim();
+    return VALID_THREAD_ID_RE.test(s) ? s : '';
+  }
+
+  function lastThreadStorageKey() {
+    return `agy_last_thread_id:${BASE || '/'}`;
+  }
+
+  function readSavedThreadId() {
+    return normalizeThreadId(lsGet(lastThreadStorageKey(), ''));
+  }
+
+  function syncThreadUrl(id) {
+    if (isAiHubEmbed() || typeof location === 'undefined' || typeof history === 'undefined') return;
+    try {
+      const url = new URL(location.href);
+      const next = normalizeThreadId(id);
+      const prev = url.searchParams.get('thread') || '';
+      const hadLegacyId = url.searchParams.has('id');
+      if (next) url.searchParams.set('thread', next);
+      else url.searchParams.delete('thread');
+      url.searchParams.delete('id');
+      if (prev === next && !hadLegacyId) return;
+      const nextUrl = url.pathname + url.search + url.hash;
+      history.replaceState(null, '', nextUrl);
+    } catch {}
+  }
+
+  function persistActiveThreadId(id) {
+    const clean = normalizeThreadId(id);
+    if (!clean) return;
+    lsSet(lastThreadStorageKey(), clean);
+    syncThreadUrl(clean);
+  }
+
+  function clearPersistedThreadId(targetId = '') {
+    const cleanTarget = normalizeThreadId(targetId);
+    const key = lastThreadStorageKey();
+    const curSaved = readSavedThreadId();
+    if (!cleanTarget || curSaved === cleanTarget) {
+      lsDel(key);
+    }
+    if (!isAiHubEmbed() && typeof location !== 'undefined') {
+      try {
+        const q = new URLSearchParams(location.search);
+        const urlId = normalizeThreadId(q.get('thread') || q.get('id') || '');
+        if (!cleanTarget || urlId === cleanTarget) {
+          syncThreadUrl('');
+        }
+      } catch {}
+    }
+  }
+
+  function pickMostRecentThreadId(excludeId = '') {
+    const cleanExclude = normalizeThreadId(excludeId);
+    const list = Array.isArray(S.threads) ? S.threads : [];
+    const sorted = [...list]
+      .filter(t => t && normalizeThreadId(t.id) && normalizeThreadId(t.id) !== cleanExclude)
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    return sorted[0] ? sorted[0].id : '';
+  }
+
+  function recoverFromUnavailableThread(id) {
+    clearPersistedThreadId(id);
+    if (S.restoringThreadId === id && !S.thread) {
+      S.restoringThreadId = '';
+      const fallbackId = pickMostRecentThreadId(id);
+      if (fallbackId) {
+        openThread(fallbackId);
+        return true;
+      }
+    }
+    return false;
   }
   function esc(s) {
     if (SR().escapeHtml) return SR().escapeHtml(s);
@@ -1439,6 +1518,8 @@
     setToken('');
     S.csrfToken = '';
     S.pendingDeepThread = '';
+    S.restoringThreadId = '';
+    clearPersistedThreadId('');
     S.threadId = null;
     S.thread = null;
     S.renderedTurnSigs.clear();
@@ -2440,6 +2521,7 @@
       if (err.status === 410) {
         S.threadCache.delete(id);
         closeWs();
+        if (recoverFromUnavailableThread(id)) return null;
         updateSwarmTopbar(null);
         updateStatusBadge('disconnected', err.message || '会话已不存在');
         const stream = $('timeline-stream');
@@ -2496,9 +2578,10 @@
         applyThreadDelta(msg);
       } else if (msg.type === 'disconnected') {
         intentional = true;
+        closeWs();
+        if (recoverFromUnavailableThread(id)) return;
         updateStatusBadge('disconnected', msg.message || '会话已断开');
         showToast(msg.message || '会话连接已断开', 'warn');
-        closeWs();
       }
     };
 
@@ -2611,6 +2694,8 @@
       stopPtTicker();
     }
     S.threadId = id;
+    S.restoringThreadId = opts.isRestore ? id : '';
+    persistActiveThreadId(id);
     if (isNew) restoreDraft(id);
     if (isSidebarDrawerLayout()) setSidebarOpen(false);
     renderProjectTree();
@@ -2817,6 +2902,9 @@
 
   function applyThreadSnapshot(thread) {
     if (!thread || (S.threadId && thread.id && thread.id !== S.threadId)) return;
+    if (thread.id && thread.id === S.restoringThreadId) {
+      S.restoringThreadId = '';
+    }
     const prevId = S.thread && S.thread.id;
     const isFirstForThread = !prevId || prevId !== thread.id;
     if (thread.range) thread.range = normalizeRange(thread.range);
@@ -7351,9 +7439,12 @@
     renderBtwReferences();
     syncComposerState();
     await Promise.all([loadModelsAndDefaults(), checkHealthz()]);
-    loadSlashCommands({ silent: true, threadId: deepThread || '' });
-    await fetchThreads({ autoSelectFirst: !deepThread, silent: true });
-    if (deepThread) openThread(deepThread);
+    const explicitThread = normalizeThreadId(deepThread);
+    const savedThread = explicitThread ? '' : readSavedThreadId();
+    const targetThread = explicitThread || savedThread;
+    loadSlashCommands({ silent: true, threadId: targetThread });
+    await fetchThreads({ autoSelectFirst: !targetThread, silent: true });
+    if (targetThread) openThread(targetThread, { isRestore: true });
     else if (!S.threadId && isSidebarDrawerLayout()) setSidebarOpen(true);
     startTimers();
     if (!isPageVisible()) scheduleBgSuspend();
