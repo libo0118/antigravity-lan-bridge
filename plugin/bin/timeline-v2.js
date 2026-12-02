@@ -116,7 +116,7 @@ function isActiveTaskStep(step) {
     const res = (g.result && typeof g.result === 'object') ? g.result : {};
     const sri = (res.stepRenderInfo && typeof res.stepRenderInfo === 'object') ? res.stepRenderInfo : {};
     const toolName = (step.metadata && step.metadata.toolCall && step.metadata.toolCall.name) || '';
-    if (toolName === 'update_focus' || toolName === 'update_steps' || typeof args.focus === 'string' || sri.hidden === true) {
+    if (toolName === 'update_focus' || toolName === 'update_steps' || toolName === 'ask_question' || typeof args.focus === 'string' || sri.hidden === true) {
       return false;
     }
   }
@@ -941,12 +941,96 @@ function createTimelineV2(deps) {
     return [{ kind: 'step', item, _isCreate: created }];
   }
 
-  function parseGenericV2(step, stepIndex, at, completedAt, dur, ctx) {
+  function parseGenericAskResultTextV2(raw) {
+    const text = String(raw || '');
+    const out = new Map();
+    if (!text.trim()) return out;
+    const lines = text.split(/\r?\n/);
+    let curIdx = null;
+    let buf = [];
+    const flush = () => {
+      if (curIdx != null) out.set(curIdx, buf.join('\n').trim());
+      curIdx = null;
+      buf = [];
+    };
+    for (const line of lines) {
+      const m = /^A(\d+):\s*(.*)$/.exec(line);
+      if (m) {
+        flush();
+        curIdx = Number(m[1]) - 1;
+        buf = [m[2]];
+      } else if (curIdx != null) {
+        if (/^(?:Created At|Completed At):/i.test(line)) { flush(); continue; }
+        buf.push(line);
+      }
+    }
+    flush();
+    return out;
+  }
+
+  function extractGenericAskDataV2(step) {
+    const g = (step && step.generic && typeof step.generic === 'object') ? step.generic : null;
+    if (!g) return null;
+    const args = (g.args && typeof g.args === 'object') ? g.args : {};
+    const res = (g.result && typeof g.result === 'object') ? g.result : {};
+    const toolName = String(
+      (step.metadata && step.metadata.toolCall && step.metadata.toolCall.name)
+      || g.toolName || g.name || ''
+    ).trim();
+
+    let rawQs = args.questions;
+    if (typeof rawQs === 'string') {
+      try { rawQs = JSON.parse(rawQs); } catch { rawQs = null; }
+    }
+    if (!Array.isArray(rawQs) && toolName === 'ask_question') {
+      const argJson = step.metadata && step.metadata.toolCall && step.metadata.toolCall.argumentsJson;
+      if (typeof argJson === 'string' && argJson.trim()) {
+        try {
+          const parsedArgs = JSON.parse(argJson);
+          if (Array.isArray(parsedArgs && parsedArgs.questions)) rawQs = parsedArgs.questions;
+          else if (typeof (parsedArgs && parsedArgs.questions) === 'string') rawQs = JSON.parse(parsedArgs.questions);
+        } catch { /* ignore */ }
+      }
+    }
+    if (!Array.isArray(rawQs) || !rawQs.length) return null;
+    const looksLikeQuestions = toolName === 'ask_question'
+      || rawQs.every(q => q && typeof q === 'object' && typeof q.question === 'string' && Array.isArray(q.options));
+    if (!looksLikeQuestions) return null;
+
+    let rawResultText = typeof res.result === 'string'
+      ? res.result
+      : (typeof g.result === 'string' ? g.result : '');
+    if (!rawResultText && res.stepRenderInfo && Array.isArray(res.stepRenderInfo.contentBlocks)) {
+      rawResultText = res.stepRenderInfo.contentBlocks
+        .map(cb => (cb && (cb.markdown || cb.text || (cb.terminal && cb.terminal.output))) || '')
+        .filter(Boolean)
+        .join('\n');
+    }
+    const resultAnswers = parseGenericAskResultTextV2(rawResultText);
+    const cancelled = /CANCEL/i.test(String(step.status || ''))
+      || Boolean(res.cancelled)
+      || /(?:user\s+cancelled|cancelled\s+by\s+user|用户已取消)/i.test(rawResultText);
+
+    return {
+      source: 'generic',
+      questions: rawQs,
+      responses: Array.isArray(res.responses) ? res.responses : [],
+      resultAnswers,
+      cancelled,
+    };
+  }
+
+  function parseGenericV2(step, stepIndex, cascadeId, at, completedAt, dur, ctx) {
     const g = step.generic || {};
     const args = (g.args && typeof g.args === 'object') ? g.args : {};
     const res = (g.result && typeof g.result === 'object') ? g.result : {};
     const sri = (res.stepRenderInfo && typeof res.stepRenderInfo === 'object') ? res.stepRenderInfo : {};
     const toolName = (step.metadata && step.metadata.toolCall && step.metadata.toolCall.name) || '';
+
+    const genericAsk = extractGenericAskDataV2(step);
+    if (genericAsk) {
+      return parseAskQuestionV2(step, stepIndex, cascadeId, at, completedAt, ctx, genericAsk);
+    }
 
     if (toolName === 'update_steps' || (typeof args.steps === 'string' && !sri.titlePrefix)) {
       let list = parsePlanStepsV2(args.steps);
@@ -1112,45 +1196,143 @@ function createTimelineV2(deps) {
     });
   }
 
-  function parseAskQuestionV2(step, stepIndex, cascadeId, at, completedAt, ctx) {
-    const aq = step.askQuestion || {};
+  function normalizeAskOptionV2(o, oi) {
+    if (typeof o === 'string') return { id: String(oi), label: o.trim(), description: '' };
+    if (!o || typeof o !== 'object') return { id: String(oi), label: '', description: '' };
+    const label = String(o.text || o.label || o.value || '').trim();
+    const description = String(o.description || o.subtitle || '').trim();
+    const id = o.id != null ? String(o.id) : String(oi);
+    return { id, label, description };
+  }
+
+  function getAskQuestionAnswerStateV2(q, resp, textAnswer, optsNormalized) {
+    const selA = Array.isArray(q && q.selectedOptionIds) ? q.selectedOptionIds
+      : (Array.isArray(q && q.selected_option_ids) ? q.selected_option_ids : []);
+    const selB = Array.isArray(resp && resp.selectedOptionIds) ? resp.selectedOptionIds
+      : (Array.isArray(resp && resp.selected_option_ids) ? resp.selected_option_ids : []);
+    const selectedIds = [...new Set([...selA, ...selB].map(x => String(x)).filter(Boolean))];
+    let writeIn = String(
+      (q && (q.writeInResponse || q.write_in_response || q.customAnswer))
+      || (resp && (resp.writeInResponse || resp.write_in_response || resp.customAnswer))
+      || ''
+    ).trim();
+
+    const rawTextAns = String(textAnswer || '').trim();
+    if (rawTextAns && !selectedIds.length && !writeIn) {
+      const opts = Array.isArray(optsNormalized) ? optsNormalized : [];
+      const exactHit = opts.find(o => o.label === rawTextAns);
+      if (exactHit) {
+        selectedIds.push(exactHit.id);
+      } else {
+        // 多选结果可能用逗号/分号/换行拼接，先按完整标签匹配，剩余文本落到 writeIn
+        const matched = [];
+        let remain = rawTextAns;
+        for (const o of opts) {
+          if (o.label && remain.includes(o.label)) {
+            matched.push(o.id);
+            remain = remain.split(o.label).join(' ');
+          }
+        }
+        if (matched.length) {
+          for (const id of matched) if (!selectedIds.includes(id)) selectedIds.push(id);
+          const leftover = remain.replace(/^[\s,，;；、]+|[\s,，;；、]+$/g, '').trim();
+          if (leftover) writeIn = leftover;
+        } else {
+          writeIn = rawTextAns;
+        }
+      }
+    }
+
+    const hasAnswer = selectedIds.length > 0 || writeIn.length > 0;
+    return { selectedIds, writeIn, hasAnswer };
+  }
+
+  function clearReplyAskInteractions(ctx) {
+    if (!ctx) return;
+    if (Array.isArray(ctx.pendingInteractions) && ctx.pendingInteractions.length) {
+      ctx.pendingInteractions = ctx.pendingInteractions.filter(it => it && it.mode !== 'reply');
+    }
+    if (ctx.activeAutoSkippedAskBlock && ctx.activeAutoSkippedAskBlock.block) {
+      ctx.activeAutoSkippedAskBlock.block.markdown = `**已跳过的选项**\n\n${ctx.activeAutoSkippedAskBlock.body}`;
+      ctx.activeAutoSkippedAskBlock = null;
+    }
+  }
+
+  function parseAskQuestionV2(step, stepIndex, cascadeId, at, completedAt, ctx, overrideData = null) {
+    const aq = overrideData || step.askQuestion || {};
     const qs = Array.isArray(aq.questions) ? aq.questions : [];
+    const resps = Array.isArray(aq.responses) ? aq.responses : [];
+    const resultAnswers = aq.resultAnswers instanceof Map ? aq.resultAnswers : new Map();
     const answered = step.status === 'CORTEX_STEP_STATUS_DONE';
-    const canceled = /CANCEL/i.test(String(step.status || ''));
-    if (!answered && !canceled && qs.length) {
+    const canceled = /CANCEL/i.test(String(step.status || '')) || Boolean(aq.cancelled);
+    if (!qs.length) return [];
+
+    const normalizedOptsList = qs.map(q => (Array.isArray(q && q.options) ? q.options : [])
+      .map((o, oi) => normalizeAskOptionV2(o, oi))
+      .filter(o => o.label));
+    const answerStates = qs.map((q, qi) => getAskQuestionAnswerStateV2(
+      q, resps[qi], resultAnswers.get(qi), normalizedOptsList[qi]
+    ));
+    const hasAnyAnswer = answerStates.some(st => st.hasAnswer);
+    const isAutoSkipped = answered && !canceled && !hasAnyAnswer;
+
+    // 新的 ask_question 出现时，清理之前尚未回复的自动跳过选项卡片
+    clearReplyAskInteractions(ctx);
+
+    const questionsPayload = qs.map((q, qi) => ({
+      id: `q${qi}`,
+      question: String((q && q.question) || ''),
+      multiSelect: Boolean(q && (q.isMultiSelect || q.is_multi_select || q.multiSelect || q.multi_select || q.allowMultiple)),
+      options: normalizedOptsList[qi],
+    }));
+
+    if (!answered && !canceled) {
       ctx.pendingInteractions.push({
         id: `${cascadeId}|${stepIndex}`,
         type: 'ask_question',
+        mode: 'native',
+        autoSkipped: false,
         supported: true,
-        questions: qs.map((q, qi) => ({
-          id: `q${qi}`,
-          question: String((q && q.question) || ''),
-          multiSelect: Boolean(q && (q.isMultiSelect || q.multiSelect)),
-          options: (Array.isArray(q && q.options) ? q.options : []).map(o => ({
-            label: typeof o === 'string' ? o : ((o && (o.text || o.label)) || ''),
-          })).filter(o => o.label),
-        })),
+        questions: questionsPayload,
+      });
+    } else if (isAutoSkipped) {
+      ctx.pendingInteractions.push({
+        id: `${cascadeId}|${stepIndex}`,
+        type: 'ask_question',
+        mode: 'reply',
+        autoSkipped: true,
+        supported: true,
+        questions: questionsPayload,
       });
     }
-    if (!qs.length) return [];
+
     const lines = [];
     qs.forEach((q, qi) => {
+      const st = answerStates[qi];
+      const selIds = new Set(st.selectedIds);
       lines.push(`**${qi + 1}. ${String((q && q.question) || '').trim()}**`);
-      const selIds = new Set(Array.isArray(q && q.selectedOptionIds) ? q.selectedOptionIds.map(String) : []);
-      (Array.isArray(q && q.options) ? q.options : []).forEach((o, oi) => {
-        const lbl = typeof o === 'string' ? o : ((o && (o.text || o.label)) || '');
-        const oid = (o && o.id != null) ? String(o.id) : String(oi);
-        if (lbl) lines.push(`${selIds.has(oid) || selIds.has(String(oi)) ? '- [x] ' : '- '}${lbl}`);
+      normalizedOptsList[qi].forEach((opt, oi) => {
+        const checked = selIds.has(opt.id) || selIds.has(String(oi));
+        lines.push(`${checked ? '- [x] ' : '- '}${opt.label}`);
       });
+      if (st.writeIn) lines.push(`- [x] 自定义回答：${st.writeIn}`);
     });
-    return [{
-      kind: 'block',
-      block: {
-        id: `s${stepIndex}:ask`, type: 'assistant', stepIndex,
-        at: completedAt || at, completedAt: completedAt || at,
-        markdown: `**${answered ? '已确认的选项' : '等待确认'}**\n\n${lines.join('\n')}`,
-      },
-    }];
+
+    const body = lines.join('\n');
+    let heading = '等待确认';
+    if (canceled) heading = '已取消的问题';
+    else if (answered && hasAnyAnswer) heading = '已确认的选项';
+    else if (isAutoSkipped) heading = '待你选择（当前权限模式已自动跳过阻塞等待，请在下方选项卡片中点选回复）';
+
+    const block = {
+      id: `s${stepIndex}:ask`, type: 'assistant', stepIndex,
+      at: completedAt || at, completedAt: completedAt || at,
+      markdown: `**${heading}**\n\n${body}`,
+    };
+    if (isAutoSkipped) {
+      ctx.activeAutoSkippedAskBlock = { block, body };
+    }
+    return [{ kind: 'block', block }];
   }
 
   function parseErrorMessageV2(step, stepIndex, at, completedAt) {
@@ -1222,7 +1404,7 @@ function createTimelineV2(deps) {
     if (t.endsWith('MCP_TOOL') && step.mcpTool) return parseMcpToolV2(step, stepIndex, at, completedAt, dur);
     if (t.endsWith('RUN_COMMAND') && step.runCommand) return parseRunCommandV2(step, stepIndex, at, completedAt, dur);
     if (t.endsWith('CODE_ACTION') && step.codeAction) return parseCodeActionV2(step, stepIndex, at, completedAt, dur);
-    if (t.endsWith('GENERIC') && step.generic) return parseGenericV2(step, stepIndex, at, completedAt, dur, ctx);
+    if (t.endsWith('GENERIC') && step.generic) return parseGenericV2(step, stepIndex, cascadeId, at, completedAt, dur, ctx);
     if (t.endsWith('SEARCH_WEB') && step.searchWeb) return parseSearchWebV2(step, stepIndex, at, completedAt, dur);
     if (t.endsWith('LIST_RESOURCES') && step.listResources) return parseListResourcesV2(step, stepIndex, at, completedAt, dur);
     if (t.endsWith('INVOKE_SUBAGENT') && step.invokeSubagent) return parseInvokeSubagentV2(step, stepIndex, at, completedAt, dur, ctx);
@@ -1747,6 +1929,7 @@ function createTimelineV2(deps) {
       currentFocus: '',
       latestPlan: null,
       pendingInteractions: [],
+      activeAutoSkippedAskBlock: null,
       spawnBySubId: new Map(),
       isSideQuestionDetail: isSideDetail,
     };
@@ -1773,6 +1956,7 @@ function createTimelineV2(deps) {
         const userObj = parseUserInputV2(step, stepIndex, cascadeId, at);
         if (userObj) {
           ctx.currentFocus = '';
+          clearReplyAskInteractions(ctx);
           lastTurnStartIdx = i;
           cur = { firstStepIndex: stepIndex, lastStepIndex: stepIndex, user: userObj, entries: [] };
           rawTurns.push(cur);
@@ -2178,7 +2362,7 @@ function createTimelineV2(deps) {
     const subs = (t.subagents || []).map(s => `${s.id}:${s.status}:${s.stepCount}`).join(',');
     const sqs = (t.sideQuestions || []).map(x => `${x.id}:${x.status}:${x.stepCount}:${x.title || ''}`).join(',');
     const bgs = (t.backgroundTasks || []).map(b => `${b.id}:${b.expiresAt || b.startedAt || ''}`).join(',');
-    const pi = (t.pendingInteractions || []).map(x => x.id).join(',');
+    const pi = (t.pendingInteractions || []).map(x => `${x.id}:${x.mode || 'native'}`).join(',');
     const plan = t.latestPlan ? `${t.latestPlan.stepIndex}:${t.latestPlan.done}/${t.latestPlan.total}` : '';
     const sw = t.swarm ? `${t.swarm.id}:${t.swarm.head}:${t.swarm.activeCount}:${t.swarm.memberCount}` : '';
     return [

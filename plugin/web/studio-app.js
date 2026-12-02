@@ -128,6 +128,8 @@
     attachments: [],
     btwRefs: [],
     interactionDrafts: new Map(),
+    collapsedInteractions: new Set(),
+    dismissedInteractions: new Set(),
     settings: { model: 'gemini-4-hydrogen', effort: 'high', permissionMode: 'full-access' },
     ws: null,
     wsGen: 0,
@@ -2784,10 +2786,12 @@
     }
     S.lastServerSettingsSig = srvSig;
 
-    const pendingCnt = Array.isArray(thread.pendingInteractions) ? thread.pendingInteractions.length : 0;
+    const visiblePending = getVisiblePendingInteractions(thread);
+    const pendingCnt = visiblePending.length;
     const activeBgs = Array.isArray(thread.backgroundTasks) ? thread.backgroundTasks.filter(b => b && !b.isDaemon) : [];
     if (pendingCnt > 0) {
-      updateStatusBadge('waiting', `等待操作确认 (${pendingCnt})`);
+      const hasNative = visiblePending.some(it => it && it.mode !== 'reply');
+      updateStatusBadge('waiting', hasNative ? `等待操作确认 (${pendingCnt})` : `待选择选项 (${pendingCnt})`);
     } else if (thread.running) {
       updateStatusBadge('running');
     } else if (activeBgs.length > 0) {
@@ -3598,10 +3602,80 @@
     return S.interactionDrafts.get(interId);
   }
 
+  function getVisiblePendingInteractions(thread) {
+    const raw = (thread && Array.isArray(thread.pendingInteractions)) ? thread.pendingInteractions : [];
+    return raw.filter(it => it && it.id && !S.dismissedInteractions.has(it.id));
+  }
+
+  function formatAskOptionLabelHtml(label) {
+    const raw = String(label || '');
+    const m = /^\s*(?:\(Recommended\)|（推荐）|\[推荐\])\s*(.*)$/i.exec(raw);
+    if (m && m[1]) {
+      return `<span class="ask-rec-tag">推荐</span>${esc(m[1])}`;
+    }
+    return esc(raw);
+  }
+
+  function countDraftAnswered(inter, draft) {
+    const qs = Array.isArray(inter && inter.questions) ? inter.questions : [];
+    let answered = 0;
+    qs.forEach((q, qi) => {
+      const qKey = q.id || `q${qi}`;
+      const picked = Array.isArray(draft.selected[qKey]) ? draft.selected[qKey] : [];
+      const custom = String(draft.custom[qKey] || '').trim();
+      if (picked.length > 0 || custom.length > 0) answered += 1;
+    });
+    return { answered, total: qs.length };
+  }
+
+  function formatAskSubmitLabel(inter, draft, ro) {
+    if (ro) return '只读模式不可提交';
+    if (draft.submitting) return '提交中…';
+    const { answered, total } = countDraftAnswered(inter, draft);
+    const verb = inter && inter.mode === 'reply' ? '发送所选回复' : '提交回答';
+    return total > 1 ? `${verb} (${answered}/${total})` : verb;
+  }
+
+  function syncInteractionCardUi(interId) {
+    const dock = $('interaction-dock');
+    if (!dock || !S.thread) return;
+    const inter = getVisiblePendingInteractions(S.thread).find(x => x.id === interId);
+    if (!inter) return;
+    const draft = getInteractionDraft(interId);
+    const card = dock.querySelector(`[data-inter-card="${CSS.escape(interId)}"]`);
+    if (!card) return;
+    const ro = isReadonly();
+
+    card.querySelectorAll('.ask-opt-btn[data-inter-id][data-qkey][data-val]').forEach(btn => {
+      const qKey = btn.dataset.qkey;
+      const val = btn.dataset.val;
+      const multi = btn.dataset.multi === '1';
+      const cur = Array.isArray(draft.selected[qKey]) ? draft.selected[qKey] : [];
+      const isOn = cur.includes(val);
+      btn.classList.toggle('is-selected', isOn);
+      btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+      const mark = btn.querySelector('.ask-opt-mark');
+      if (mark) mark.textContent = multi ? (isOn ? '☑' : '☐') : (isOn ? '◉' : '○');
+    });
+
+    const { answered, total } = countDraftAnswered(inter, draft);
+    const prog = card.querySelector(`[data-inter-progress="${CSS.escape(interId)}"]`);
+    if (prog) prog.textContent = total > 0 ? `已选 ${answered}/${total}` : '';
+    const subBtn = card.querySelector(`[data-submit-inter="${CSS.escape(interId)}"]`);
+    if (subBtn && !draft.submitting) {
+      subBtn.textContent = formatAskSubmitLabel(inter, draft, ro);
+    }
+    if (draft.error && answered > 0) {
+      draft.error = '';
+      const errEl = card.querySelector(`[data-inter-err="${CSS.escape(interId)}"]`);
+      if (errEl) errEl.textContent = '';
+    }
+  }
+
   function renderInteractionDock(thread) {
     const dock = $('interaction-dock');
     if (!dock) return;
-    const list = (thread && Array.isArray(thread.pendingInteractions)) ? thread.pendingInteractions : [];
+    const list = getVisiblePendingInteractions(thread);
     if (!list.length) {
       if (dock.dataset.sig) {
         dock.innerHTML = '';
@@ -3612,53 +3686,104 @@
     }
 
     const ro = isReadonly();
-    const sig = list.map(it => `${it.id}:${(it.questions || []).length}:${it.supported ? 1 : 0}:${ro ? 1 : 0}`).join('|');
+    const sig = list.map(it => {
+      const collapsed = S.collapsedInteractions.has(it.id) ? 1 : 0;
+      return `${it.id}:${(it.questions || []).length}:${it.mode || 'native'}:${it.supported ? 1 : 0}:${collapsed}:${ro ? 1 : 0}`;
+    }).join('|');
     if (dock.dataset.sig === sig && dock.children.length) {
       setVisible(dock, true);
       return;
     }
+
+    const prevScroll = new Map();
+    dock.querySelectorAll('.ask-card-body[data-inter-body]').forEach(el => {
+      prevScroll.set(el.dataset.interBody, el.scrollTop);
+    });
+
     dock.dataset.sig = sig;
     setVisible(dock, true);
 
     dock.innerHTML = list.map(inter => {
       const draft = getInteractionDraft(inter.id);
       const qs = Array.isArray(inter.questions) ? inter.questions : [];
+      const isReply = inter.mode === 'reply';
+      const collapsed = S.collapsedInteractions.has(inter.id);
+      const { answered, total } = countDraftAnswered(inter, draft);
+      const titleText = isReply ? '待选择回复' : '等待你的决策';
+
+      const headerHtml = `<div class="ask-card-header">` +
+        `<div class="ask-card-title-wrap">` +
+        `<span class="ask-card-title">${esc(titleText)}</span>` +
+        `<span class="ask-progress-pill" data-inter-progress="${esc(inter.id)}">已选 ${answered}/${total}</span>` +
+        `</div>` +
+        `<div class="ask-card-head-actions">` +
+        `<button class="ask-head-btn" type="button" data-toggle-inter-collapse="${esc(inter.id)}" aria-expanded="${collapsed ? 'false' : 'true'}">${collapsed ? '展开选择' : '收起'}</button>` +
+        (isReply ? `<button class="ask-head-btn ask-head-btn-ghost" type="button" data-dismiss-inter="${esc(inter.id)}" title="忽略此选项卡片">忽略</button>` : '') +
+        `</div></div>`;
+
+      if (collapsed) {
+        return `<div class="ask-card is-collapsed" data-inter-card="${esc(inter.id)}">${headerHtml}</div>`;
+      }
+
+      const hintHtml = isReply
+        ? `<div class="ask-card-hint">当前权限模式已自动跳过阻塞等待；点选下方选项后，点击提交将自动整理为消息发送。</div>`
+        : '';
+
       const qHtml = qs.map((q, qi) => {
         const qKey = q.id || `q${qi}`;
         const picked = Array.isArray(draft.selected[qKey]) ? draft.selected[qKey] : [];
         const customVal = draft.custom[qKey] || '';
         const opts = Array.isArray(q.options) ? q.options : [];
+        const stacked = opts.some(o => {
+          const lbl = typeof o === 'string' ? o : (o && (o.label || o.text) || '');
+          const desc = typeof o === 'object' && o ? String(o.description || '') : '';
+          return lbl.length > 24 || desc.length > 0;
+        });
         const optHtml = opts.map(o => {
           const label = typeof o === 'string' ? o : (o && (o.label || o.text) || '');
+          const desc = typeof o === 'object' && o ? String(o.description || '').trim() : '';
           const isOn = picked.includes(label);
-          return `<button class="ask-opt-btn${isOn ? ' is-selected' : ''}" type="button" data-inter-id="${esc(inter.id)}" data-qkey="${esc(qKey)}" data-multi="${q.multiSelect ? '1' : '0'}" data-val="${esc(label)}"${ro ? ' disabled' : ''}>` +
-            `<span>${q.multiSelect ? (isOn ? '☑ ' : '☐ ') : (isOn ? '◉ ' : '○ ')}${esc(label)}</span></button>`;
+          const mark = q.multiSelect ? (isOn ? '☑' : '☐') : (isOn ? '◉' : '○');
+          return `<button class="ask-opt-btn${isOn ? ' is-selected' : ''}" type="button" aria-pressed="${isOn ? 'true' : 'false'}" data-inter-id="${esc(inter.id)}" data-qkey="${esc(qKey)}" data-multi="${q.multiSelect ? '1' : '0'}" data-val="${esc(label)}"${ro ? ' disabled' : ''}>` +
+            `<span class="ask-opt-mark" aria-hidden="true">${mark}</span>` +
+            `<span class="ask-opt-content"><span class="ask-opt-text">${formatAskOptionLabelHtml(label)}</span>` +
+            (desc ? `<span class="ask-opt-desc">${esc(desc)}</span>` : '') +
+            `</span></button>`;
         }).join('');
         return `<div class="ask-q-block" data-qkey="${esc(qKey)}">` +
-          `<div class="ask-q-label">${esc(q.question || `问题 ${qi + 1}`)}${q.multiSelect ? '（可多选）' : ''}</div>` +
-          (optHtml ? `<div class="ask-options">${optHtml}</div>` : '') +
-          `<input class="ask-custom-input" type="text" data-inter-id="${esc(inter.id)}" data-qkey="${esc(qKey)}" value="${esc(customVal)}" placeholder="${ro ? '只读模式不可编辑' : '或输入自定义回答…'}"${ro ? ' disabled' : ''}>` +
+          `<div class="ask-q-label"><span class="ask-q-num">${qi + 1}.</span><span>${esc(q.question || `问题 ${qi + 1}`)}</span>` +
+          (q.multiSelect ? `<span class="ask-q-tag">多选</span>` : '') +
+          `</div>` +
+          (optHtml ? `<div class="ask-options${stacked ? ' is-stacked' : ''}">${optHtml}</div>` : '') +
+          `<input class="ask-custom-input" type="text" data-inter-id="${esc(inter.id)}" data-qkey="${esc(qKey)}" value="${esc(customVal)}" placeholder="${ro ? '只读模式不可编辑' : '补充说明或输入自定义回答…'}"${ro ? ' disabled' : ''}>` +
           `</div>`;
       }).join('');
 
-      return `<div class="ask-card" data-inter-card="${esc(inter.id)}">` +
-        `<div class="ask-card-title">等待你的决策</div>` +
-        qHtml +
-        (draft.error ? `<div class="ask-err" data-inter-err="${esc(inter.id)}">${esc(draft.error)}</div>` : `<div class="ask-err" data-inter-err="${esc(inter.id)}"></div>`) +
+      return `<div class="ask-card${isReply ? ' is-reply-mode' : ''}" data-inter-card="${esc(inter.id)}">` +
+        headerHtml +
+        `<div class="ask-card-body" data-inter-body="${esc(inter.id)}">${hintHtml}${qHtml}</div>` +
+        `<div class="ask-card-footer">` +
+        `<div class="ask-err" data-inter-err="${esc(inter.id)}">${draft.error ? esc(draft.error) : ''}</div>` +
         `<div class="ask-actions">` +
-        `<button class="btn-primary" type="button" data-submit-inter="${esc(inter.id)}"${(draft.submitting || ro) ? ' disabled' : ''}${ro ? ' title="只读模式不可提交"' : ''}>${ro ? '只读模式不可提交' : (draft.submitting ? '提交中…' : '提交回答')}</button>` +
-        `</div></div>`;
+        `<button class="btn-primary" type="button" data-submit-inter="${esc(inter.id)}"${(draft.submitting || ro) ? ' disabled' : ''}${ro ? ' title="只读模式不可提交"' : ''}>${esc(formatAskSubmitLabel(inter, draft, ro))}</button>` +
+        `</div></div></div>`;
     }).join('');
+
+    dock.querySelectorAll('.ask-card-body[data-inter-body]').forEach(el => {
+      const saved = prevScroll.get(el.dataset.interBody);
+      if (typeof saved === 'number' && saved > 0) el.scrollTop = saved;
+    });
   }
 
   async function submitInteraction(interId) {
     if (isReadonly()) return;
     if (!S.threadId || !S.thread) return;
-    const inter = (S.thread.pendingInteractions || []).find(x => x.id === interId);
+    const inter = getVisiblePendingInteractions(S.thread).find(x => x.id === interId);
     if (!inter) return;
     const draft = getInteractionDraft(interId);
     const answers = {};
     const qs = Array.isArray(inter.questions) ? inter.questions : [];
+    let hasAnyAnswer = false;
     qs.forEach((q, qi) => {
       const qKey = q.id || `q${qi}`;
       const picked = Array.isArray(draft.selected[qKey]) ? draft.selected[qKey] : [];
@@ -3667,32 +3792,52 @@
         const merged = [...picked];
         if (custom && !merged.includes(custom)) merged.push(custom);
         answers[qKey] = merged.length ? merged : '';
+        if (merged.length) hasAnyAnswer = true;
+      } else if (picked[0] && custom && custom !== picked[0]) {
+        answers[qKey] = [picked[0], custom];
+        hasAnyAnswer = true;
       } else {
-        answers[qKey] = picked[0] || custom || '';
+        const val = picked[0] || custom || '';
+        answers[qKey] = val;
+        if (val) hasAnyAnswer = true;
       }
     });
 
-    draft.submitting = true;
-    draft.error = '';
     const dock = $('interaction-dock');
     const btn = dock && dock.querySelector(`[data-submit-inter="${CSS.escape(interId)}"]`);
     const errEl = dock && dock.querySelector(`[data-inter-err="${CSS.escape(interId)}"]`);
+    if (!hasAnyAnswer) {
+      draft.error = '请至少选择一个选项或填写回答';
+      if (errEl) errEl.textContent = draft.error;
+      showToast(draft.error, 'error');
+      return;
+    }
+
+    draft.submitting = true;
+    draft.error = '';
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
     if (errEl) errEl.textContent = '';
 
     try {
-      await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(S.threadId)}/respond`), {
+      const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(S.threadId)}/respond`), {
         approvalId: interId,
         answers,
+        mode: inter.mode || 'native',
+        model: S.settings.model,
+        effort: S.settings.effort,
+        permissionMode: S.settings.permissionMode,
       });
       S.interactionDrafts.delete(interId);
+      S.collapsedInteractions.delete(interId);
+      S.dismissedInteractions.add(interId);
       if (dock) delete dock.dataset.sig;
-      showToast('已提交回答', 'ok');
+      syncThreadHeaderAndControls(S.thread, false);
+      showToast(res && res.mode === 'message_fallback' ? '已按所选选项发送回复' : '已提交回答', 'ok');
       fetchThreadHttp(S.threadId, { silent: true });
     } catch (err) {
       draft.submitting = false;
       draft.error = err.message || '提交失败';
-      if (btn) { btn.disabled = false; btn.textContent = '提交回答'; }
+      if (btn) { btn.disabled = false; btn.textContent = formatAskSubmitLabel(inter, draft, false); }
       if (errEl) errEl.textContent = draft.error;
       showToast(draft.error, 'error');
     }
@@ -6842,6 +6987,26 @@
     const dock = $('interaction-dock');
     if (dock) {
       dock.addEventListener('click', ev => {
+        const toggleBtn = ev.target.closest('[data-toggle-inter-collapse]');
+        if (toggleBtn) {
+          const id = toggleBtn.dataset.toggleInterCollapse;
+          if (S.collapsedInteractions.has(id)) S.collapsedInteractions.delete(id);
+          else S.collapsedInteractions.add(id);
+          delete dock.dataset.sig;
+          renderInteractionDock(S.thread);
+          return;
+        }
+        const dismissBtn = ev.target.closest('[data-dismiss-inter]');
+        if (dismissBtn) {
+          const id = dismissBtn.dataset.dismissInter;
+          S.dismissedInteractions.add(id);
+          S.collapsedInteractions.delete(id);
+          S.interactionDrafts.delete(id);
+          delete dock.dataset.sig;
+          if (S.thread) syncThreadHeaderAndControls(S.thread, false);
+          else renderInteractionDock(null);
+          return;
+        }
         if (isReadonly()) return;
         const optBtn = ev.target.closest('[data-inter-id][data-qkey][data-val]');
         if (optBtn) {
@@ -6856,8 +7021,7 @@
           } else {
             draft.selected[qKey] = cur[0] === val ? [] : [val];
           }
-          delete dock.dataset.sig;
-          renderInteractionDock(S.thread);
+          syncInteractionCardUi(id);
           return;
         }
         const subBtn = ev.target.closest('[data-submit-inter]');
@@ -6867,8 +7031,17 @@
         if (isReadonly()) return;
         const inp = ev.target.closest('[data-inter-id][data-qkey]');
         if (!inp || inp.tagName !== 'INPUT') return;
-        const draft = getInteractionDraft(inp.dataset.interId);
+        const id = inp.dataset.interId;
+        const draft = getInteractionDraft(id);
         draft.custom[inp.dataset.qkey] = inp.value;
+        syncInteractionCardUi(id);
+      });
+      dock.addEventListener('keydown', ev => {
+        if (ev.key !== 'Enter' || ev.isComposing) return;
+        const inp = ev.target.closest('.ask-custom-input');
+        if (!inp) return;
+        ev.preventDefault();
+        inp.blur();
       });
     }
   }

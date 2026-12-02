@@ -2752,18 +2752,32 @@ function stepToItems(step, key, threadId) {
   }
   if (t.endsWith('ASK_QUESTION') && step.askQuestion) {
     const qs = Array.isArray(step.askQuestion.questions) ? step.askQuestion.questions : [];
+    const resps = Array.isArray(step.askQuestion.responses) ? step.askQuestion.responses : [];
     const lines = [];
+    let hasAnyAnswer = false;
     qs.forEach((q, i) => {
       const title = String((q && q.question) || '').trim();
       lines.push(`**${i + 1}. ${title}**`);
+      const resp = resps[i] || null;
+      const selIds = new Set([
+        ...(Array.isArray(q && q.selectedOptionIds) ? q.selectedOptionIds : []),
+        ...(Array.isArray(resp && resp.selectedOptionIds) ? resp.selectedOptionIds : []),
+      ].map(String));
+      const writeIn = String((q && q.writeInResponse) || (resp && resp.writeInResponse) || '').trim();
+      if (selIds.size > 0 || writeIn) hasAnyAnswer = true;
       const opts = Array.isArray(q && q.options) ? q.options : [];
-      opts.forEach(o => {
-        const label = typeof o === 'string' ? o : (o.text || o.label || '');
-        if (label) lines.push(`- ${label}`);
+      opts.forEach((o, oi) => {
+        const label = typeof o === 'string' ? o : (o.text || o.label || o.value || '');
+        const oid = (o && typeof o === 'object' && o.id != null) ? String(o.id) : String(oi);
+        if (label) lines.push(`${selIds.has(oid) || selIds.has(String(oi)) ? '- [x] ' : '- '}${label}`);
       });
+      if (writeIn) lines.push(`- [x] 自定义回答：${writeIn}`);
     });
     const answered = step.status === 'CORTEX_STEP_STATUS_DONE';
-    const head = answered ? '已确认的选项' : '等你确认（在下方卡片里选）';
+    const canceled = /CANCEL/i.test(String(step.status || '')) || Boolean(step.askQuestion.cancelled);
+    const head = canceled
+      ? '已取消的问题'
+      : (answered ? (hasAnyAnswer ? '已确认的选项' : '已跳过的选项') : '等你确认（在下方卡片里选）');
     return [{ ...base, role: 'assistant', kind: 'agentMessage', text: `**${head}**\n\n${lines.join('\n')}`, at }];
   }
   if (t.endsWith('CHECKPOINT')) return [];
@@ -3100,13 +3114,14 @@ async function threadState(cfg, cascadeId, title) {
         requests.push({
           id: `${cascadeId}|${i}`,
           method: 'item/tool/requestUserInput',
-          supported: false,
+          supported: true,
           params: {
             questions: qs.map((q, qi) => ({
               id: `q${qi}`,
               question: String((q && q.question) || ''),
+              multiSelect: Boolean(q && (q.isMultiSelect || q.is_multi_select || q.multiSelect || q.multi_select || q.allowMultiple)),
               options: (Array.isArray(q && q.options) ? q.options : []).map(o => ({
-                label: typeof o === 'string' ? o : ((o && (o.text || o.label)) || ''),
+                label: typeof o === 'string' ? o : ((o && (o.text || o.label || o.value)) || ''),
               })).filter(o => o.label),
             })),
           },
@@ -4113,12 +4128,25 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     }
     if (act === 'respond') {
       try {
-        const r = await respondAsk(cfg, body.approvalId, body.answers || {});
+        const r = await respondAsk(cfg, body.approvalId, body.answers || {}, {
+          expectedCascadeId: id,
+          mode: body.mode || '',
+          sendOpts: {
+            model: body.model,
+            effort: body.effort,
+            permissionMode: body.permissionMode,
+          },
+        });
         return send(res, 200, r);
       } catch (e) {
         log(`V2 回答失败: ${e.message}`);
-        const blocked = /input not registered/i.test(e.message);
-        return fail(res, blocked ? 409 : 502, blocked ? '这个问题只能在电脑端（Antigravity 窗口）回答' : `回答失败：${e.message}`);
+        const code = Number.isInteger(e.statusCode)
+          ? e.statusCode
+          : (/input not registered/i.test(e.message) ? 409 : 502);
+        const msg = code === 400
+          ? e.message
+          : (code === 409 ? '这个问题当前无法原生提交，请尝试直接回复消息' : `回答失败：${e.message}`);
+        return fail(res, code, msg);
       }
     }
     if (act === 'interrupt') {
@@ -4706,16 +4734,136 @@ async function handle(req, res, cfg) {
   return fail(res, 404, 'not found');
 }
 
+// 兼容旧版 CORTEX_STEP_TYPE_ASK_QUESTION 与 Antigravity 2.x CORTEX_STEP_TYPE_GENERIC(ask_question)
+function extractAskStepData(step) {
+  if (!step || typeof step !== 'object') return null;
+  const t = String(step.type || '');
+  if (t.endsWith('ASK_QUESTION') && step.askQuestion) {
+    const qs = Array.isArray(step.askQuestion.questions) ? step.askQuestion.questions : [];
+    return { source: 'ask_question', questions: qs };
+  }
+  if (t.endsWith('GENERIC') && step.generic && typeof step.generic === 'object') {
+    const g = step.generic;
+    const args = (g.args && typeof g.args === 'object') ? g.args : {};
+    const toolName = String(
+      (step.metadata && step.metadata.toolCall && step.metadata.toolCall.name)
+      || g.toolName || g.name || ''
+    ).trim();
+    let rawQs = args.questions;
+    if (typeof rawQs === 'string') {
+      try { rawQs = JSON.parse(rawQs); } catch { rawQs = null; }
+    }
+    if (!Array.isArray(rawQs) && toolName === 'ask_question') {
+      const argJson = step.metadata && step.metadata.toolCall && step.metadata.toolCall.argumentsJson;
+      if (typeof argJson === 'string' && argJson.trim()) {
+        try {
+          const parsedArgs = JSON.parse(argJson);
+          if (Array.isArray(parsedArgs && parsedArgs.questions)) rawQs = parsedArgs.questions;
+          else if (typeof (parsedArgs && parsedArgs.questions) === 'string') rawQs = JSON.parse(parsedArgs.questions);
+        } catch { /* ignore */ }
+      }
+    }
+    if (Array.isArray(rawQs) && rawQs.length) {
+      const looksLikeQuestions = toolName === 'ask_question'
+        || rawQs.every(q => q && typeof q === 'object' && typeof q.question === 'string' && Array.isArray(q.options));
+      if (looksLikeQuestions) return { source: 'generic', questions: rawQs };
+    }
+  }
+  return null;
+}
+
 // /remote/action：前端点开会话、加载更早历史、改设置、发消息都走这里。
+// 将前端提交的 answers ({ q0: "选项" | ["选项A", "补充"] }) 对齐到 askQuestion 的每道题。
+function buildAskResponses(qs, answers) {
+  const labelOf = o => (typeof o === 'string' ? o.trim() : String((o && (o.text || o.label || o.value)) || '').trim());
+  const idOf = (o, idx) => ((o && typeof o === 'object' && o.id != null) ? String(o.id) : String(idx));
+  return (Array.isArray(qs) ? qs : []).map((q, qi) => {
+    const opts = Array.isArray(q && q.options) ? q.options : [];
+    const rawPicked = answers ? answers[`q${qi}`] : '';
+    const pickedList = Array.isArray(rawPicked)
+      ? rawPicked.map(v => String(v || '').trim()).filter(Boolean)
+      : (String(rawPicked || '').trim() ? [String(rawPicked).trim()] : []);
+    const selectedOptionIds = [];
+    const selectedLabels = [];
+    const writeIns = [];
+    for (const val of pickedList) {
+      const hit = opts.findIndex((o, idx) => labelOf(o) === val || idOf(o, idx) === val);
+      if (hit >= 0) {
+        const oid = idOf(opts[hit], hit);
+        if (!selectedOptionIds.includes(oid)) {
+          selectedOptionIds.push(oid);
+          selectedLabels.push(labelOf(opts[hit]));
+        }
+      } else {
+        writeIns.push(val);
+      }
+    }
+    const skipped = !selectedOptionIds.length && !writeIns.length;
+    return {
+      response: {
+        ...q,
+        selectedOptionIds,
+        writeInResponse: writeIns.join(', '),
+        skipped,
+      },
+      summary: {
+        index: qi,
+        question: String((q && q.question) || `问题 ${qi + 1}`).trim(),
+        selectedLabels,
+        writeIn: writeIns.join('；'),
+        skipped,
+      },
+    };
+  });
+}
+
+function formatAskAnswersMessage(summaries) {
+  const list = Array.isArray(summaries) ? summaries : [];
+  const answered = list.filter(s => s && !s.skipped);
+  if (!answered.length) return '';
+  if (list.length === 1) {
+    const s = list[0];
+    const parts = [];
+    if (s.selectedLabels.length) parts.push(s.selectedLabels.join('；'));
+    if (s.writeIn) parts.push(`补充：${s.writeIn}`);
+    return `${s.question}：${parts.join('；')}`;
+  }
+  const lines = ['我的选择如下：'];
+  for (const s of list) {
+    const parts = [];
+    if (s.selectedLabels.length) parts.push(s.selectedLabels.join('；'));
+    if (s.writeIn) parts.push(`补充：${s.writeIn}`);
+    const val = parts.length ? parts.join('；') : '（未选择 / 按默认）';
+    lines.push(`${s.index + 1}. ${s.question}：${val}`);
+  }
+  return lines.join('\n');
+}
+
 // 回答反重力的 ask_question：approvalId 形如 "<cascadeId>|<stepIndex>"，
-// answers 是 {q0:"选项文本", q1:"..."}（Codey 前端问题卡片的提交格式）。
-async function respondAsk(cfg, approvalId, answers) {
+// answers 是 {q0:"选项文本" | ["选项A", "补充"], q1:"..."}。
+// 当原生等待句柄活跃时走 HandleCascadeUserInteraction；
+// 当极速模式已自动跳过（step 已 DONE）或桌面窗口未注册监听（input not registered）时，
+// 自动无缝回退为结构化用户消息发送，确保手机端始终可选可交。
+async function respondAsk(cfg, approvalId, answers, opts = {}) {
   const raw = String(approvalId || '');
   const cut = raw.lastIndexOf('|');
-  if (cut < 0) throw new Error('请求标识无效');
+  if (cut < 0) {
+    const err = new Error('请求标识无效');
+    err.statusCode = 400;
+    throw err;
+  }
   const cascadeId = raw.slice(0, cut);
   const stepIndex = Number(raw.slice(cut + 1));
-  if (!Number.isInteger(stepIndex) || stepIndex < 0) throw new Error('步骤索引无效');
+  if (!Number.isInteger(stepIndex) || stepIndex < 0) {
+    const err = new Error('步骤索引无效');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (opts.expectedCascadeId && opts.expectedCascadeId !== cascadeId) {
+    const err = new Error('请求标识与当前会话不匹配');
+    err.statusCode = 400;
+    throw err;
+  }
   let step = null;
   try {
     const r0 = await lsRpc(cfg, 'GetCascadeTrajectorySteps', { cascadeId, stepOffset: stepIndex });
@@ -4725,41 +4873,54 @@ async function respondAsk(cfg, approvalId, answers) {
     const steps = (await lsRpc(cfg, 'GetCascadeTrajectorySteps', { cascadeId })).steps || [];
     step = steps[stepIndex] || null;
   }
-  if (!step || !String(step.type || '').endsWith('ASK_QUESTION')) throw new Error('这条问题已经不存在了，请在电脑端确认');
-  const qs = Array.isArray(step.askQuestion && step.askQuestion.questions) ? step.askQuestion.questions : [];
-  const labelOf = o => (typeof o === 'string' ? o : ((o && (o.text || o.label)) || ''));
-  const idOf = (o, idx) => ((o && typeof o === 'object' && o.id != null) ? String(o.id) : String(idx));
-  const responses = qs.map((q, qi) => {
-    const opts = Array.isArray(q && q.options) ? q.options : [];
-    const rawPicked = answers ? answers[`q${qi}`] : '';
-    const pickedList = Array.isArray(rawPicked)
-      ? rawPicked.map(v => String(v || '').trim()).filter(Boolean)
-      : (String(rawPicked || '').trim() ? [String(rawPicked).trim()] : []);
-    const selectedOptionIds = [];
-    const writeIns = [];
-    for (const val of pickedList) {
-      const hit = opts.findIndex(o => labelOf(o) === val);
-      if (hit >= 0) {
-        const oid = idOf(opts[hit], hit);
-        if (!selectedOptionIds.includes(oid)) selectedOptionIds.push(oid);
-      } else {
-        writeIns.push(val);
-      }
+  const askData = extractAskStepData(step);
+  if (!askData) {
+    const err = new Error('这条问题已经不存在了，请刷新会话查看最新状态');
+    err.statusCode = 404;
+    throw err;
+  }
+  const qs = askData.questions;
+  const built = buildAskResponses(qs, answers);
+  const responses = built.map(x => x.response);
+  const summaries = built.map(x => x.summary);
+  const answeredCount = summaries.filter(s => !s.skipped).length;
+  const stepDone = step.status === 'CORTEX_STEP_STATUS_DONE';
+  const preferReply = stepDone || opts.mode === 'reply';
+
+  if (!preferReply) {
+    try {
+      await lsRpc(cfg, 'HandleCascadeUserInteraction', {
+        cascadeId,
+        interaction: { trajectoryId: cascadeId, stepIndex, interaction: { askQuestion: { responses, cancelled: false } } },
+      });
+      invalidateTrajCache();
+      log(`已原生回答 ${cascadeId} 第 ${stepIndex} 步的 ${answeredCount}/${responses.length} 个问题`);
+      return { status: 'ok', mode: 'native', answered: answeredCount, total: responses.length };
+    } catch (e) {
+      const msg = String((e && e.message) || '');
+      const canFallback = /input not registered|not found|already|completed|expired|no pending|invalid|precondition|unsupported|not an? ask/i.test(msg);
+      if (!canFallback || opts.allowFallback === false) throw e;
+      log(`原生回答 ${cascadeId}#${stepIndex} 不可用（${msg}），自动回退为结构化回复消息`);
     }
-    return {
-      ...q,
-      selectedOptionIds,
-      writeInResponse: writeIns.join(', '),
-      skipped: !selectedOptionIds.length && !writeIns.length,
-    };
-  });
-  await lsRpc(cfg, 'HandleCascadeUserInteraction', {
-    cascadeId,
-    interaction: { trajectoryId: cascadeId, stepIndex, interaction: { askQuestion: { responses, cancelled: false } } },
-  });
-  invalidateTrajCache();
-  log(`已回答 ${cascadeId} 第 ${stepIndex} 步的 ${responses.length} 个问题`);
-  return { status: 'ok', answered: responses.length };
+  }
+
+  const replyText = formatAskAnswersMessage(summaries);
+  if (!replyText) {
+    const err = new Error('请至少选择一个选项或输入自定义回答');
+    err.statusCode = 400;
+    throw err;
+  }
+  const sendRes = await sendUserMessage(cfg, cascadeId, replyText, opts.sendOpts || {});
+  log(`已通过结构化回复发送 ${cascadeId} 第 ${stepIndex} 步的 ${answeredCount}/${responses.length} 个选项`);
+  return {
+    status: 'ok',
+    mode: 'message_fallback',
+    answered: answeredCount,
+    total: responses.length,
+    text: replyText,
+    model: sendRes.model || null,
+    permissionMode: sendRes.permissionMode || null,
+  };
 }
 
 // ─── 文件引用解析：Codey 前端点开消息里的文件时会 POST /remote/files/resolve ───
@@ -5076,14 +5237,23 @@ async function remoteAction(res, cfg, body) {
   }
   if (action === 'respond') {
     try {
-      const r = await respondAsk(cfg, body.approvalId, body.answers || {});
+      const st = body.settings || {};
+      const r = await respondAsk(cfg, body.approvalId, body.answers || {}, {
+        expectedCascadeId: threadId || '',
+        mode: body.mode || '',
+        sendOpts: {
+          model: st.model || body.model,
+          effort: st.effort || body.effort,
+          permissionMode: st.permissionMode || body.permissionMode,
+        },
+      });
       return send(res, 200, r);
     } catch (e) {
       log(`回答失败: ${e.message}`);
-      const why = /input not registered/i.test(e.message)
-        ? '这个问题只能在电脑端（Antigravity 窗口）回答：交互输入只有发起该对话的窗口才能提交，手机端只做展示。'
-        : `回答失败：${e.message}`;
-      return fail(res, /input not registered/i.test(e.message) ? 409 : 502, why);
+      const code = Number.isInteger(e.statusCode)
+        ? e.statusCode
+        : (/input not registered/i.test(e.message) ? 409 : 502);
+      return fail(res, code, code === 400 ? e.message : `回答失败：${e.message}`);
     }
   }
   if (action === 'send' || action === 'steer') {
@@ -5881,8 +6051,13 @@ async function cmdServe() {
     try { flushFilesStoreSync(); } catch {}
     try { flushSessionsSync(); } catch {}
     try { fs.unlinkSync(P.runtime()); } catch {}
-    if (uiServer) { try { uiServer.close(); } catch {} }
-    server.close(() => process.exit(0));
+    if (uiServer) {
+      try { uiServer.close(); } catch {}
+      try { if (typeof uiServer.closeAllConnections === 'function') uiServer.closeAllConnections(); } catch {}
+    }
+    try { server.close(() => process.exit(0)); } catch {}
+    try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch {}
+    setTimeout(() => process.exit(0), 1500).unref();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -6141,6 +6316,9 @@ module.exports = {
   buildTextBlocksPlainFallback,
   sendUserMessage,
   createThread,
+  extractAskStepData,
+  buildAskResponses,
+  formatAskAnswersMessage,
   respondAsk,
   resolveSideQuestionMeta,
   SIDE_Q_META_CACHE,

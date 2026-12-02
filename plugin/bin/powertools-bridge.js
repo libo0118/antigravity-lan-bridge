@@ -131,7 +131,7 @@ function buildExecutionHint(cascadeId, thread) {
     }
   }
 
-  const waiting = pending.length > 0;
+  const waiting = pending.some(it => it && it.mode !== 'reply');
   const notFullyIdle = activeSubagents.length > 0 || bgTasks.length > 0 || Number(thread.activeTaskCount) > 0;
   const status = running ? 2 : 1;
 
