@@ -144,23 +144,37 @@ test('顶栏 Swarm 胶囊尺寸对齐 .status-badge 且 getSwarmSummary 仅统�
     const w2Id = '33333333-3333-4333-8333-333333333333';
     const swDir = path.join(tmpDir, 'brain', convId, '.system_generated', 'swarm');
     fs.mkdirSync(swDir, { recursive: true });
-    for (const cid of [convId, w1Id, w2Id]) {
-      const logDir = path.join(tmpDir, 'brain', cid, '.system_generated', 'logs');
-      fs.mkdirSync(logDir, { recursive: true });
-      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), JSON.stringify({
-        step_index: 0,
-        type: 'USER_INPUT',
-        created_at: new Date().toISOString(),
-        content: 'work',
-      }) + '\n');
-    }
+    const logDirOf = cid => {
+      const d = path.join(tmpDir, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(d, { recursive: true });
+      return path.join(d, 'transcript.jsonl');
+    };
+    const userLine = (idx, txt) => JSON.stringify({
+      step_index: idx,
+      type: 'USER_INPUT',
+      created_at: new Date().toISOString(),
+      content: txt,
+    });
+    const doneLine = idx => JSON.stringify({
+      step_index: idx,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date().toISOString(),
+      content: 'done',
+    });
+
+    // coordinator 和 narrator 处于 working（仅 USER_INPUT 未回复），worker-idle 已回复处于 waiting
+    fs.writeFileSync(logDirOf(convId), userLine(0, 'coordinate') + '\n');
+    fs.writeFileSync(logDirOf(w2Id), userLine(0, 'narrate') + '\n');
+    const w1TrPath = logDirOf(w1Id);
+    fs.writeFileSync(w1TrPath, userLine(0, 'task 1') + '\n' + doneLine(1) + '\n');
+
     const membersPath = path.join(swDir, 'members.json');
     fs.writeFileSync(membersPath, JSON.stringify({
       title: '测试协同',
       members: {
-        coordinator: { role: 'coordinator', status: 'working', conversation_id: convId },
-        narrator: { role: 'narrator', status: 'working', conversation_id: w2Id },
-        'worker-idle': { role: 'worker', status: 'waiting', conversation_id: w1Id },
+        coordinator: { role: 'coordinator', conversation_id: convId },
+        narrator: { role: 'narrator', conversation_id: w2Id },
+        'worker-idle': { role: 'worker', conversation_id: w1Id },
       },
     }));
     const { getSwarmSummary } = require('../swarm-board.js');
@@ -168,18 +182,10 @@ test('顶栏 Swarm 胶囊尺寸对齐 .status-badge 且 getSwarmSummary 仅统�
     assert.equal(s1.activeCount, 0);
     assert.equal(s1.memberCount, 1);
 
-    // 唤醒 1 个 worker 后 activeCount 应为 1（依然排除 coordinator 与 narrator）
-    fs.writeFileSync(membersPath, JSON.stringify({
-      title: '测试协同',
-      members: {
-        coordinator: { role: 'coordinator', status: 'working', conversation_id: convId },
-        narrator: { role: 'narrator', status: 'working', conversation_id: w2Id },
-        'worker-1': { role: 'worker', status: 'working', conversation_id: w1Id },
-      },
-    }));
-    // 略微修改 mtime 避免同毫秒缓存命中
+    // 唤醒 worker-1（追加一条未完成 USER_INPUT）后 activeCount 应为 1（仍排除 coordinator 与 narrator）
+    fs.appendFileSync(w1TrPath, userLine(2, 'task 2') + '\n');
     const future = new Date(Date.now() + 2000);
-    fs.utimesSync(membersPath, future, future);
+    fs.utimesSync(w1TrPath, future, future);
     const s2 = getSwarmSummary(convId);
     assert.equal(s2.activeCount, 1);
     assert.equal(s2.memberCount, 1);
