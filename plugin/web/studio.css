@@ -703,6 +703,21 @@ body.inspector-open .app-shell {
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
+.thread-bg-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.thread-bg-indicator svg { width: 14px; height: 14px; display: block; }
+.thread-bg-indicator.is-timer { color: var(--info); }
+.thread-item.is-active .thread-bg-indicator,
+.thread-item:hover .thread-bg-indicator { color: var(--fg); }
 .sidebar-empty { padding: 28px 14px; text-align: center; font-size: 12.8px; color: var(--fg-muted); }
 
 .sidebar-footer {
@@ -786,6 +801,8 @@ body[data-theme="dark"] .ico-moon { display: none; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-faint); }
 .status-badge[data-state="running"] { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
 .status-badge[data-state="running"] .status-dot { background: var(--ok); animation: pulse-dot 1.4s infinite; }
+.status-badge[data-state="background"] { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+.status-badge[data-state="background"] .status-dot { background: var(--info); animation: pulse-dot 1.8s infinite; }
 .status-badge[data-state="waiting"] { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
 .status-badge[data-state="waiting"] .status-dot { background: var(--warn); }
 .status-badge[data-state="error"],
@@ -3851,6 +3868,7 @@ body[data-theme="dark"] .insp-swarm-count { color: #052E16; }
 @media (prefers-reduced-motion: reduce) {
   .thread-item-dot,
   .status-badge[data-state="running"] .status-dot,
+  .status-badge[data-state="background"] .status-dot,
   .live-spinner,
   .wg-block.is-running .wg-dot,
   .composer-ref-chip.is-flash,

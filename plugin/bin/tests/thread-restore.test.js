@@ -195,3 +195,82 @@ test('顶栏 Swarm 胶囊尺寸对齐 .status-badge 且 getSwarmSummary 仅统�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('listThreadsV2 区分后台命令/定时任务且忽略 daemon，前端包含后台状态渲染与样式', async () => {
+  const { createTimelineV2 } = require('../timeline-v2.js');
+  const engine = createTimelineV2({
+    lsRpc: async () => ({}),
+    sessionIndex: async () => [
+      { id: 'thr-cmd', title: '极空间客户端', running: false, updatedAt: '2026-12-02T06:33:00Z' },
+      { id: 'thr-timer', title: '定时巡检', running: false, updatedAt: '2026-12-02T06:32:00Z' },
+      { id: 'thr-daemon', title: '常驻服务', running: false, updatedAt: '2026-12-02T06:31:00Z' },
+    ],
+    readProjects: () => [],
+    projectForPath: () => null,
+    modelTable: async () => [],
+    baseById: id => (id ? { id, label: id } : null),
+    nameOfEnum: () => null,
+    modelBaseOf: () => null,
+    effortOf: () => null,
+    familyOfModel: s => String(s || ''),
+    ORCH_BY_FAMILY: {},
+    PRESET_TO_MODE: {},
+    prefsMap: () => ({}),
+    photoAttachment: () => null,
+    uriToPath: s => String(s || ''),
+    shortPath: s => String(s || ''),
+    readUri: () => '',
+    prettyJson: v => JSON.stringify(v),
+    textOf: v => String(v || ''),
+    cmdPurpose: () => '',
+    humanErrorText: e => String(e || ''),
+    shortTitle: s => String(s || ''),
+    toMs: v => (v ? Date.parse(v) || 0 : 0),
+    goneMark: () => {},
+    goneHas: () => false,
+    childMeta: async () => ({}),
+    resolveSideQuestionMeta: async () => null,
+    listBackgroundTasks: async () => ({
+      ok: true,
+      tasks: [
+        {
+          conversationId: 'thr-cmd',
+          task: { taskId: 't1', stepIndex: 10, toolName: 'run_command', toolSummary: 'Harvest candidates', description: 'python step2.py', isDaemon: false },
+        },
+        {
+          conversationId: 'thr-timer',
+          task: { taskId: 't2', stepIndex: 11, toolName: 'schedule', toolSummary: '30s timer', description: 'Wait 30s', isDaemon: false },
+        },
+        {
+          conversationId: 'thr-daemon',
+          task: { taskId: 't3', stepIndex: 12, toolName: 'run_command', toolSummary: 'Vite dev', description: 'npm run dev', isDaemon: true },
+        },
+      ],
+    }),
+  });
+
+  const res = await engine.listThreadsV2({}, { limit: 10 });
+  const byId = Object.fromEntries(res.threads.map(t => [t.id, t]));
+  assert.equal(byId['thr-cmd'].backgroundTaskCount, 1);
+  assert.equal(byId['thr-cmd'].backgroundCommandCount, 1);
+  assert.equal(byId['thr-cmd'].backgroundTimerCount, 0);
+  assert.equal(byId['thr-cmd'].backgroundTaskKind, 'command');
+  assert.equal(byId['thr-cmd'].backgroundTaskTitle, 'Harvest candidates');
+
+  assert.equal(byId['thr-timer'].backgroundTaskCount, 1);
+  assert.equal(byId['thr-timer'].backgroundCommandCount, 0);
+  assert.equal(byId['thr-timer'].backgroundTimerCount, 1);
+  assert.equal(byId['thr-timer'].backgroundTaskKind, 'timer');
+
+  assert.equal(byId['thr-daemon'].backgroundTaskCount, 0);
+  assert.equal(byId['thr-daemon'].backgroundTaskKind, '');
+
+  const css = fs.readFileSync(path.resolve(__dirname, '../../web/studio.css'), 'utf8');
+  const appJs = fs.readFileSync(APP_JS_PATH, 'utf8');
+  assert.match(appJs, /thread-bg-indicator/);
+  assert.match(appJs, /backgroundTaskKind/);
+  assert.match(appJs, /updateStatusBadge\('background'/);
+  assert.match(css, /\.thread-bg-indicator\s*\{/);
+  assert.match(css, /\.status-badge\[data-state="background"\]\s*\{/);
+  assert.doesNotMatch(css, /var\(--(?:surface|bg-elev|muted|danger)\b/);
+});

@@ -2076,11 +2076,42 @@ function createTimelineV2(deps) {
     const projectsRaw = readProjects().filter(p => p.id !== 'default-cli-project' && !p.isSidecar);
     const subCounts = new Map();
     const runningSubCounts = new Map();
-    const bgCounts = new Map();
+    const bgMap = new Map();
     for (const row of Array.isArray(bgRes && bgRes.tasks) ? bgRes.tasks : []) {
       const cid = row && row.conversationId;
       const tk = row && row.task;
-      if (cid && tk && !tk.isDaemon) bgCounts.set(cid, (bgCounts.get(cid) || 0) + 1);
+      if (!cid || !tk || tk.isDaemon) continue;
+      const entry = buildBgTaskEntry({
+        id: tk.taskId,
+        stepIndex: tk.stepIndex,
+        toolName: tk.toolName,
+        toolSummary: tk.toolSummary || '',
+        descRaw: tk.description || '',
+        titleRaw: tk.toolSummary || '',
+        startRaw: tk.startTime,
+        isDaemon: Boolean(tk.isDaemon),
+        args: {},
+        step: null,
+      });
+      let agg = bgMap.get(cid);
+      if (!agg) {
+        agg = { count: 0, commandCount: 0, timerCount: 0, kind: '', title: '' };
+        bgMap.set(cid, agg);
+      }
+      agg.count += 1;
+      if (entry.kind === 'command') {
+        agg.commandCount += 1;
+        if (agg.kind !== 'command') {
+          agg.kind = 'command';
+          agg.title = entry.title || '';
+        }
+      } else {
+        agg.timerCount += 1;
+        if (!agg.kind) {
+          agg.kind = entry.kind || 'timer';
+          agg.title = entry.title || '';
+        }
+      }
     }
     for (const t of all) {
       if (!t.isSub) continue;
@@ -2094,6 +2125,7 @@ function createTimelineV2(deps) {
       const pm = resolveProjectMeta(projectsRaw, t.projectId, t.cwd);
       const runningSubCount = runningSubCounts.get(t.id) || 0;
       const sw = typeof getSwarmSummary === 'function' ? getSwarmSummary(t.id) : null;
+      const bgInfo = bgMap.get(t.id) || null;
       return {
         id: t.id,
         title: t.title,
@@ -2106,7 +2138,11 @@ function createTimelineV2(deps) {
         stepCount: Number(t.stepCount) || 0,
         subagentCount: subCounts.get(t.id) || 0,
         runningSubagentCount: runningSubCount,
-        backgroundTaskCount: bgCounts.get(t.id) || 0,
+        backgroundTaskCount: bgInfo ? bgInfo.count : 0,
+        backgroundCommandCount: bgInfo ? bgInfo.commandCount : 0,
+        backgroundTimerCount: bgInfo ? bgInfo.timerCount : 0,
+        backgroundTaskKind: bgInfo ? bgInfo.kind : '',
+        backgroundTaskTitle: bgInfo ? bgInfo.title : '',
         hasSwarm: Boolean(sw && sw.exists),
         swarmActiveCount: (sw && sw.activeCount) || 0,
       };

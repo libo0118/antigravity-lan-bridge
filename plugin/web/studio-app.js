@@ -1681,6 +1681,8 @@
       connecting: '连接中',
       connected: '已连接',
       running: '工作中',
+      background: '后台运行',
+      waiting: '待确认',
       disconnected: '已断开',
     };
     const cssState = state === 'connecting' ? 'waiting' : (state === 'disconnected' ? 'offline' : state);
@@ -2389,7 +2391,7 @@
     const ro = isReadonly();
     const projSig = S.projects.map(p => `${p.id}:${p.name || ''}`).join(',');
     const threadSig = S.threads.map(t =>
-      `${t.id}:${t.title || ''}:${t.running ? 1 : 0}:${t.updatedAt || ''}:${t.runningSubagentCount || 0}:${t.subagentCount || 0}:${t.projectId || ''}:${t.projectName || ''}`
+      `${t.id}:${t.title || ''}:${t.running ? 1 : 0}:${t.updatedAt || ''}:${t.runningSubagentCount || 0}:${t.subagentCount || 0}:${t.backgroundTaskCount || 0}:${t.backgroundTaskKind || ''}:${t.projectId || ''}:${t.projectName || ''}`
     ).join('|');
     const uiSig = `${S.threadId || ''}|${q}|${ro ? 1 : 0}|c:${Array.from(S.collapsedProjects).sort().join(',')}|e:${Array.from(S.expandedProjectGroups).sort().join(',')}`;
     const treeSig = `${uiSig}||${projSig}||${threadSig}`;
@@ -2438,17 +2440,32 @@
         const active = t.id === S.threadId;
         const runSubs = Number(t.runningSubagentCount) || 0;
         const totalSubs = Number(t.subagentCount) || 0;
+        const bgCnt = Number(t.backgroundTaskCount) || 0;
+        const bgKind = String(t.backgroundTaskKind || (bgCnt > 0 ? 'command' : ''));
+        const bgTitle = String(t.backgroundTaskTitle || '');
         const subTitle = totalSubs > runSubs
           ? `${runSubs} 个子代理运行中（历史共 ${totalSubs} 个）`
           : `${runSubs} 个子代理运行中`;
         const subBadge = runSubs > 0
           ? `<span class="thread-sub-badge is-running" title="${esc(subTitle)}">${runSubs} 子代理</span>`
           : '';
-        return `<button class="thread-item${active ? ' is-active' : ''}${t.running ? ' is-running' : ''}" type="button" data-thread-id="${esc(t.id)}" title="${esc(t.title || '新对话')}">` +
+        let bgHtml = '';
+        if (bgCnt > 0) {
+          const isTimer = bgKind === 'timer' || bgKind === 'cron';
+          const bgTip = `${isTimer ? '定时等待中' : '后台命令运行中'}${bgTitle ? '：' + bgTitle : ''}${bgCnt > 1 ? `（共 ${bgCnt} 项）` : ''} · ${relTime(t.updatedAt)}`;
+          const bgSvg = isTimer
+            ? `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8.5" r="5.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 5.6V8.6L10 9.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+            : `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5L6.5 8L3 11.5M8 11.5H13" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+          bgHtml = `<span class="thread-bg-indicator${isTimer ? ' is-timer' : ''}" title="${esc(bgTip)}" aria-label="${esc(bgTip)}">${bgSvg}${bgCnt > 1 ? `<span>${bgCnt}</span>` : ''}</span>`;
+        }
+        const tailHtml = (!t.running && bgCnt > 0)
+          ? bgHtml
+          : `${bgHtml}<span class="thread-item-meta">${esc(relTime(t.updatedAt))}</span>`;
+        return `<button class="thread-item${active ? ' is-active' : ''}${t.running ? ' is-running' : ''}${bgCnt > 0 ? ' has-bg-task' : ''}" type="button" data-thread-id="${esc(t.id)}" title="${esc(t.title || '新对话')}">` +
           (t.running ? `<span class="thread-item-dot" aria-hidden="true"></span>` : '') +
           `<span class="thread-item-title">${esc(t.title || '新对话')}</span>` +
           subBadge +
-          `<span class="thread-item-meta">${esc(relTime(t.updatedAt))}</span>` +
+          tailHtml +
           `</button>`;
       }).join('') + (moreCount > 0 && !q ? `<button class="proj-more-btn" type="button" data-more-group="${esc(g.id)}">${showAll ? '收起' : `展开全部 (${items.length})`}</button>` : '');
 
@@ -2767,7 +2784,22 @@
     }
     S.lastServerSettingsSig = srvSig;
 
-    updateStatusBadge(thread.running ? 'running' : 'connected');
+    const pendingCnt = Array.isArray(thread.pendingInteractions) ? thread.pendingInteractions.length : 0;
+    const activeBgs = Array.isArray(thread.backgroundTasks) ? thread.backgroundTasks.filter(b => b && !b.isDaemon) : [];
+    if (pendingCnt > 0) {
+      updateStatusBadge('waiting', `等待操作确认 (${pendingCnt})`);
+    } else if (thread.running) {
+      updateStatusBadge('running');
+    } else if (activeBgs.length > 0) {
+      const cmdTask = activeBgs.find(b => b.kind === 'command');
+      const lead = cmdTask || activeBgs[0];
+      const bgDetail = lead && lead.title
+        ? `${cmdTask ? '后台命令' : '后台任务'}：${lead.title}${activeBgs.length > 1 ? `（共 ${activeBgs.length} 项）` : ''}`
+        : `后台任务运行中 (${activeBgs.length})`;
+      updateStatusBadge('background', bgDetail);
+    } else {
+      updateStatusBadge('connected');
+    }
     updateHeaderCrumbs(thread);
     updateSwarmTopbar(thread);
     renderBtwBar(thread);
@@ -2820,10 +2852,25 @@
         ? Number(thread.runningSubagentCount)
         : (Array.isArray(thread.subagents) ? thread.subagents.filter(s => s.status === 'running').length : (row.runningSubagentCount || 0));
       const nextTotalSubs = Array.isArray(thread.subagents) ? thread.subagents.length : (row.subagentCount || 0);
-      if (row.running !== nextRunning || row.title !== thread.title || (row.runningSubagentCount || 0) !== nextRunSubs || (row.subagentCount || 0) !== nextTotalSubs) {
+      const activeBgs = Array.isArray(thread.backgroundTasks) ? thread.backgroundTasks.filter(b => b && !b.isDaemon) : null;
+      const nextBgCount = activeBgs ? activeBgs.length : (Number(row.backgroundTaskCount) || 0);
+      const leadBg = activeBgs && activeBgs.length ? (activeBgs.find(b => b.kind === 'command') || activeBgs[0]) : null;
+      const nextBgKind = activeBgs ? (leadBg ? (leadBg.kind || 'command') : '') : (row.backgroundTaskKind || '');
+      const nextBgTitle = activeBgs ? (leadBg ? (leadBg.title || '') : '') : (row.backgroundTaskTitle || '');
+      if (
+        row.running !== nextRunning
+        || row.title !== thread.title
+        || (row.runningSubagentCount || 0) !== nextRunSubs
+        || (row.subagentCount || 0) !== nextTotalSubs
+        || (row.backgroundTaskCount || 0) !== nextBgCount
+        || (row.backgroundTaskKind || '') !== nextBgKind
+      ) {
         row.running = nextRunning;
         row.runningSubagentCount = nextRunSubs;
         row.subagentCount = nextTotalSubs;
+        row.backgroundTaskCount = nextBgCount;
+        row.backgroundTaskKind = nextBgKind;
+        row.backgroundTaskTitle = nextBgTitle;
         if (thread.title) row.title = thread.title;
         renderProjectTree();
       }
