@@ -1772,7 +1772,7 @@ body[data-theme="dark"] .ico-moon { display: none; }
    WorkGroup — 1:1 Antigravity Timeline Line & Left Vertical Guide Rail
    ========================================================================== */
 
-.turn-blocks { display: flex; flex-direction: column; gap: 10px; }
+.turn-blocks { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 
 .wg-block {
   display: flex;
@@ -2211,7 +2211,7 @@ body[data-theme="dark"] .ext-badge[data-ext="html"] { color: #FDBA74; }
 .plan-step.is-skipped { color: var(--fg-faint); text-decoration: line-through; }
 
 /* Assistant Block */
-.assistant-block { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.assistant-block { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; min-width: 0; }
 .assistant-foot {
   display: flex;
   align-items: center;
@@ -2313,7 +2313,7 @@ body[data-theme="dark"] .ext-badge[data-ext="html"] { color: #FDBA74; }
    Editorial Markdown & Pure Local Syntax Highlighting
    ========================================================================== */
 
-.md-body { font-size: 14.6px; line-height: 1.7; color: var(--fg); word-break: break-word; }
+.md-body { font-size: 14.6px; line-height: 1.7; color: var(--fg); word-break: break-word; min-width: 0; }
 .md-body > :first-child { margin-top: 0; }
 .md-body > :last-child { margin-bottom: 0; }
 .md-body p { margin: 0 0 11px; }
@@ -2399,16 +2399,39 @@ body[data-theme="dark"] .ext-badge[data-ext="html"] { color: #FDBA74; }
 /* Tables */
 .md-table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   margin: 12px 0;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--bg-surface);
 }
-.md-table { width: 100%; border-collapse: collapse; font-size: 13.3px; }
-.md-table th, .md-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-.md-table th { background: var(--bg-subtle); font-weight: 620; color: var(--fg); white-space: nowrap; }
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.3px;
+  line-height: 1.55;
+}
+.md-table th, .md-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  min-width: 72px;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.md-table th {
+  background: var(--bg-subtle);
+  font-weight: 620;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.md-table .md-inline-code {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
 .md-table tr:last-child td { border-bottom: none; }
 .md-table tbody tr:hover { background: var(--bg-hover); }
 
@@ -3729,6 +3752,21 @@ body[data-theme="dark"] .insp-swarm-count { color: #052E16; }
     animation: none;
   }
   .slash-item-tag { display: none; }
+  .md-table {
+    font-size: 12.6px;
+    line-height: 1.5;
+  }
+  .md-table th,
+  .md-table td {
+    padding: 7px 10px;
+    min-width: 104px;
+  }
+  .md-table th {
+    white-space: normal;
+  }
+  .md-table td:last-child:not(:first-child) {
+    min-width: 196px;
+  }
 }
 
 @media (max-width: 520px) {
