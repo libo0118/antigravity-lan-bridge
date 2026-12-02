@@ -1722,7 +1722,11 @@
     const sw = (thread && thread.swarm && thread.swarm.exists) ? thread.swarm : null;
     if (btn) {
       if (sw) {
-        const actCnt = Number(sw.activeCount) || 0;
+        const actCnt = Number.isFinite(Number(thread && thread.runningSubagentCount))
+          ? Number(thread.runningSubagentCount)
+          : (Array.isArray(thread && thread.subagents)
+            ? thread.subagents.filter(s => s && s.status === 'running').length
+            : (Number(sw.activeCount) || 0));
         setVisible(btn, true);
         btn.classList.toggle('is-active-swarm', actCnt > 0);
         btn.setAttribute('aria-pressed', String(S.swarmOpen));

@@ -2501,7 +2501,9 @@
     if (hasSwarm) {
       const sw = thread.swarm;
       const swTitle = sw.title || 'Swarm 协同面板';
-      const actCnt = Number(sw.activeCount) || 0;
+      const actCnt = Number.isFinite(Number(thread && thread.runningSubagentCount))
+        ? Number(thread.runningSubagentCount)
+        : subs.filter(s => s && s.status === 'running').length;
       const memCnt = Number(sw.memberCount != null ? sw.memberCount : sw.totalMemberCount) || subs.length;
       const swMeta = actCnt > 0
         ? (actCnt + ' 个运行中' + (memCnt > 0 ? ' · 共 ' + memCnt + ' 成员' : ''))

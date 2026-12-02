@@ -3906,18 +3906,17 @@ body[data-theme="dark"] .insp-swarm-count { color: #052E16; }
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 9px;
-  margin-right: 2px;
-  border-radius: 9px;
+  height: 26px;
+  padding: 0 10px;
+  margin-right: 0;
+  border-radius: 999px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--fg);
-  font-size: 12.2px;
-  font-weight: 580;
+  font-size: 12px;
+  font-weight: 560;
   white-space: nowrap;
   flex-shrink: 0;
-  box-shadow: var(--shadow-xs);
   transition: border-color 0.14s, background 0.14s, color 0.14s;
 }
 .topbar-swarm-btn:hover {
@@ -3935,18 +3934,18 @@ body[data-theme="dark"] .insp-swarm-count { color: #052E16; }
   background: var(--accent-soft);
   color: var(--accent);
 }
-.swarm-btn-ico { font-size: 13.5px; line-height: 1; flex-shrink: 0; }
+.swarm-btn-ico { font-size: 12.5px; line-height: 1; flex-shrink: 0; }
 .topbar-swarm-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 17px;
-  padding: 0 5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4.5px;
   border-radius: 999px;
   background: var(--ok);
   color: #FFFFFF;
-  font-size: 10.6px;
+  font-size: 10.5px;
   font-weight: 700;
   line-height: 1;
   font-variant-numeric: tabular-nums;
@@ -4062,10 +4061,10 @@ body[data-theme="dark"] .topbar-swarm-badge { color: #052E16; }
 
 @media (max-width: 860px) {
   .topbar-swarm-btn {
-    height: 34px;
+    height: 26px;
     padding: 0 8px;
     gap: 4px;
-    font-size: 11.8px;
+    font-size: 11.4px;
   }
   .swarm-drawer-head { padding: 0 8px 0 12px; }
 }
@@ -4073,8 +4072,8 @@ body[data-theme="dark"] .topbar-swarm-badge { color: #052E16; }
 @media (max-width: 520px) {
   .topbar-actions .icon-btn { width: 36px; height: 36px; }
   .topbar-swarm-btn {
-    height: 34px;
-    min-width: 34px;
+    height: 26px;
+    min-width: 26px;
     padding: 0 7px;
   }
   .topbar-swarm-btn .swarm-btn-text { display: none; }
@@ -4085,8 +4084,8 @@ body[data-theme="dark"] .topbar-swarm-badge { color: #052E16; }
   .topbar-actions { gap: 1px; }
   .topbar-actions .icon-btn { width: 34px; height: 34px; }
   .topbar-swarm-btn {
-    height: 32px;
-    min-width: 32px;
+    height: 26px;
+    min-width: 26px;
     padding: 0 6px;
     gap: 3px;
   }

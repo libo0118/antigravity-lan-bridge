@@ -120,3 +120,72 @@ test('会话恢复与 URL 同步核心逻辑行为验证（沙箱模拟）', () 
   assert.equal(loc.search, '?foo=1');
   assert.deepEqual(opened, ['thr-newest']);
 });
+
+test('顶栏 Swarm 胶囊尺寸对齐 .status-badge 且 getSwarmSummary 仅统计活跃子代理', () => {
+  const os = require('node:os');
+  const css = fs.readFileSync(path.resolve(__dirname, '../../web/studio.css'), 'utf8');
+  const renderJs = fs.readFileSync(path.resolve(__dirname, '../../web/studio-render.js'), 'utf8');
+  const appJs = fs.readFileSync(APP_JS_PATH, 'utf8');
+  new vm.Script(renderJs, { filename: 'studio-render.js' });
+  new vm.Script(appJs, { filename: 'studio-app.js' });
+
+  // .topbar-swarm-btn 与 .status-badge 同高 26px、同为胶囊圆角 999px
+  assert.match(css, /\.topbar-swarm-btn\s*\{[^}]*height:\s*26px;[^}]*border-radius:\s*999px;/);
+  assert.match(appJs, /thread\s*&&\s*thread\.runningSubagentCount/);
+  assert.match(renderJs, /thread\s*&&\s*thread\.runningSubagentCount/);
+
+  // 测试 getSwarmSummary 排除 coordinator：仅 coordinator 在 working 时 activeCount 应为 0
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-swarm-sum-'));
+  const prevEnv = process.env.AGY_APP_DATA_DIR;
+  try {
+    process.env.AGY_APP_DATA_DIR = tmpDir;
+    const convId = '11111111-1111-4111-8111-111111111111';
+    const w1Id = '22222222-2222-4222-8222-222222222222';
+    const w2Id = '33333333-3333-4333-8333-333333333333';
+    const swDir = path.join(tmpDir, 'brain', convId, '.system_generated', 'swarm');
+    fs.mkdirSync(swDir, { recursive: true });
+    for (const cid of [convId, w1Id, w2Id]) {
+      const logDir = path.join(tmpDir, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date().toISOString(),
+        content: 'work',
+      }) + '\n');
+    }
+    const membersPath = path.join(swDir, 'members.json');
+    fs.writeFileSync(membersPath, JSON.stringify({
+      title: '测试协同',
+      members: {
+        coordinator: { role: 'coordinator', status: 'working', conversation_id: convId },
+        narrator: { role: 'narrator', status: 'working', conversation_id: w2Id },
+        'worker-idle': { role: 'worker', status: 'waiting', conversation_id: w1Id },
+      },
+    }));
+    const { getSwarmSummary } = require('../swarm-board.js');
+    const s1 = getSwarmSummary(convId);
+    assert.equal(s1.activeCount, 0);
+    assert.equal(s1.memberCount, 1);
+
+    // 唤醒 1 个 worker 后 activeCount 应为 1（依然排除 coordinator 与 narrator）
+    fs.writeFileSync(membersPath, JSON.stringify({
+      title: '测试协同',
+      members: {
+        coordinator: { role: 'coordinator', status: 'working', conversation_id: convId },
+        narrator: { role: 'narrator', status: 'working', conversation_id: w2Id },
+        'worker-1': { role: 'worker', status: 'working', conversation_id: w1Id },
+      },
+    }));
+    // 略微修改 mtime 避免同毫秒缓存命中
+    const future = new Date(Date.now() + 2000);
+    fs.utimesSync(membersPath, future, future);
+    const s2 = getSwarmSummary(convId);
+    assert.equal(s2.activeCount, 1);
+    assert.equal(s2.memberCount, 1);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGY_APP_DATA_DIR;
+    else process.env.AGY_APP_DATA_DIR = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

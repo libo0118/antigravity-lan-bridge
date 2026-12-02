@@ -1041,7 +1041,9 @@ function getSwarmSummary(convId) {
   for (const [name, m] of Object.entries(roster.members)) {
     if (!m || typeof m !== 'object') continue;
     totalMemberCount += 1;
-    if (m.killed || isRoleWorker(name, m)) continue;
+    const cid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
+    const role = roleOf(name, m);
+    if (m.killed || isRoleWorker(name, m) || role === 'coordinator' || name === 'coordinator' || cid === swarm || cid === convId) continue;
     memberCount += 1;
     const tr = summarizeTranscript(appData, m.conversation_id).summary;
     const st = statusOf(m, tr);
