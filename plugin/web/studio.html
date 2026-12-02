@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#FAF9F7">
+  <title>__TITLE__</title>
+  <link rel="stylesheet" href="./studio.css">
+</head>
+<body>
+  <!-- 登录视图 -->
+  <section id="login-view" class="login-view" aria-label="登录" hidden>
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="9" fill="currentColor" opacity="0.12"/>
+            <path d="M8.5 22.5L14.5 9.5C15.1 8.2 16.9 8.2 17.5 9.5L23.5 22.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M11 18.2H21" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="24" cy="9.5" r="2.2" fill="var(--accent)"/>
+          </svg>
+        </div>
+        <div class="login-brand-copy">
+          <h1 class="login-title">__TITLE__</h1>
+          <p class="login-subtitle">局域网远程工作台 · 请使用配对凭据登录</p>
+        </div>
+      </div>
+
+      <div id="login-tabs" class="login-tabs" role="tablist" aria-label="登录方式">
+        <button class="login-tab is-active" type="button" role="tab" aria-selected="true" data-login-mode="password">账号密码 + TOTP</button>
+        <button class="login-tab" type="button" role="tab" aria-selected="false" data-login-mode="key">Access Key</button>
+        <button id="login-tab-wxqr" class="login-tab" type="button" role="tab" aria-selected="false" data-login-mode="wxqr" hidden>微信扫码</button>
+      </div>
+      <div id="login-mode-hint" class="login-mode-hint" hidden></div>
+
+      <form id="login-form" class="login-form" autocomplete="on" novalidate>
+        <div id="login-pane-password" class="login-pane" data-login-pane="password">
+          <div class="field">
+            <label for="login-user">用户名</label>
+            <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" required>
+          </div>
+          <div class="field">
+            <label for="login-pass">密码</label>
+            <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="输入访问密码" required>
+          </div>
+        </div>
+
+        <div id="login-pane-key" class="login-pane" data-login-pane="key" hidden>
+          <div class="field">
+            <label for="login-key">Access Key</label>
+            <div class="input-with-toggle">
+              <input id="login-key" name="accessKey" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入配对 Access Key">
+              <button id="btn-toggle-key" class="input-toggle-btn" type="button" aria-label="显示 Access Key" aria-pressed="false" title="显示/隐藏 Access Key">
+                <svg class="ico-eye" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M2.2 10C3.8 6.8 6.6 5 10 5C13.4 5 16.2 6.8 17.8 10C16.2 13.2 13.4 15 10 15C6.6 15 3.8 13.2 2.2 10Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <circle cx="10" cy="10" r="2.4" stroke="currentColor" stroke-width="1.6"/>
+                </svg>
+                <svg class="ico-eye-off" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M3 3L17 17M8.3 5.2A7.7 7.7 0 0 1 10 5C13.4 5 16.2 6.8 17.8 10A11.7 11.7 0 0 1 15 13.4M11.7 14.8A7.7 7.7 0 0 1 10 15C6.6 15 3.8 13.2 2.2 10A11.8 11.8 0 0 1 5.4 6.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="login-pane-wxqr" class="login-pane login-pane-wxqr" data-login-pane="wxqr" hidden>
+          <div class="wxqr-stage">
+            <div id="wxqr-frame" class="wxqr-frame" aria-label="微信扫码登录二维码">
+              <div class="wxqr-placeholder">正在生成二维码…</div>
+            </div>
+            <div id="wxqr-overlay" class="wxqr-overlay" hidden>
+              <span id="wxqr-overlay-text" class="wxqr-overlay-text">二维码已过期</span>
+              <button id="btn-wxqr-refresh" class="btn-wxqr-refresh" type="button">刷新二维码</button>
+            </div>
+          </div>
+          <div class="wxqr-meta">
+            <div id="wxqr-status" class="wxqr-status">正在获取登录二维码…</div>
+            <div id="wxqr-countdown" class="wxqr-countdown" hidden>有效期剩余 120s</div>
+          </div>
+          <p class="wxqr-guide">请使用已绑定的 AI 管理中心小程序扫码并在手机端确认</p>
+          <button id="btn-wxqr-retry" class="btn-wxqr-retry" type="button" hidden>刷新二维码</button>
+        </div>
+
+        <div id="login-totp-row" class="field login-totp-row">
+          <div class="field-label-row">
+            <label for="login-totp">两步验证码（TOTP）</label>
+            <span id="login-totp-hint" class="field-hint">未开启可留空</span>
+          </div>
+          <input id="login-totp" class="login-totp-input" name="totp" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="若已开启两步验证，输入 6 位动态码">
+        </div>
+        <label id="login-remember-row" class="remember-row" for="login-remember">
+          <input id="login-remember" name="remember" type="checkbox" checked>
+          <span>保持此设备登录状态（7 天）</span>
+        </label>
+        <div id="login-err" class="login-err" role="alert" aria-live="polite"></div>
+        <button id="login-submit" class="btn-primary login-submit" type="submit">
+          <span>进入工作台</span>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 10H15.5M15.5 10L11 5.5M15.5 10L11 14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- 主工作台 -->
+  <div id="app-shell" class="app-shell" hidden>
+    <!-- 移动端/中屏侧抽屉遮罩 -->
+    <div id="sidebar-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+    <!-- 左侧栏：品牌、新建、搜索、项目会话树与主题控制 -->
+    <aside id="sidebar" class="sidebar" aria-label="项目与会话导航">
+      <div class="sidebar-header">
+        <div class="sidebar-brand">
+          <span class="brand-glyph" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M5.5 18.5L10.8 6.4C11.3 5.3 12.7 5.3 13.2 6.4L18.5 18.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M8.1 14.4H15.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="sidebar-brand-name">__TITLE__</span>
+        </div>
+        <button id="btn-new-chat" class="btn-icon-text" type="button" title="新建会话">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 4.5V15.5M4.5 10H15.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+          </svg>
+          <span>新建</span>
+        </button>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <svg class="search-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="9.2" cy="9.2" r="5.4" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <input id="sidebar-search" class="sidebar-search" type="search" autocomplete="off" spellcheck="false" placeholder="筛选项目或会话…">
+      </div>
+
+      <nav id="project-tree" class="project-tree" aria-label="会话列表"></nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-theme" class="btn-ghost sidebar-footer-btn" type="button" title="切换浅色/深色主题">
+          <svg class="ico-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.6" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M10 2.5V4.2M10 15.8V17.5M2.5 10H4.2M15.8 10H17.5M4.7 4.7L5.9 5.9M14.1 14.1L15.3 15.3M15.3 4.7L14.1 5.9M5.9 14.1L4.7 15.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <svg class="ico-moon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.6 12.6A6.5 6.5 0 0 1 7.4 4.4A6.7 6.7 0 1 0 15.6 12.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+          <span class="theme-label">深色</span>
+        </button>
+        <button id="btn-logout" class="btn-ghost sidebar-footer-btn" type="button" title="退出登录">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M8.5 3.5H5.2A1.7 1.7 0 0 0 3.5 5.2V14.8A1.7 1.7 0 0 0 5.2 16.5H8.5M12.8 6.5L16.5 10L12.8 13.5M16 10H7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>退出</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 中央主对话舞台 -->
+    <main class="main-stage" aria-label="主对话区">
+      <header id="topbar" class="topbar">
+        <div class="topbar-left">
+          <button id="btn-menu" class="icon-btn mobile-only" type="button" aria-label="打开导航菜单" title="会话列表">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3.5 5.5H16.5M3.5 10H16.5M3.5 14.5H16.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <div class="breadcrumb" title="当前项目与会话">
+            <span id="crumb-project" class="crumb-project">工作区</span>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span id="crumb-title" class="crumb-title">未选择会话</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span id="status-badge" class="status-badge" data-state="idle">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text">就绪</span>
+          </span>
+          <span id="readonly-badge" class="readonly-badge" hidden title="当前为只读 Access Key，仅可查看对话与下载附件">只读模式</span>
+          <span id="proxy-warn" class="proxy-warn" hidden title="检测到系统代理不可达，可能影响模型请求">
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M9 2.8L16 15H2L9 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M9 7.2V10.4M9 12.6V12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>代理不可达</span>
+          </span>
+          <div class="topbar-actions">
+            <button id="btn-swarm" class="topbar-swarm-btn" type="button" hidden title="打开 Swarm 协同面板" aria-label="打开 Swarm 协同面板"><span class="swarm-btn-ico" aria-hidden="true">🐝</span><span class="swarm-btn-text">Swarm</span><span id="btn-swarm-badge" class="topbar-swarm-badge" hidden></span></button>
+            <button id="btn-expand-all" class="icon-btn" type="button" aria-pressed="false" title="展开/收起全部思考与过程">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M6.5 8L10 4.5L13.5 8M6.5 12L10 15.5L13.5 12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button id="btn-inspector" class="icon-btn" type="button" aria-pressed="false" title="检查器：时间轴 / 子代理 / 变更">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <rect x="3" y="3.5" width="14" height="13" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
+                <path d="M12.2 3.5V16.5" stroke="currentColor" stroke-width="1.6"/>
+              </svg>
+            </button>
+            <button id="btn-refresh" class="icon-btn" type="button" title="刷新会话">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M15.8 10A5.8 5.8 0 1 1 14 5.8M15.8 3.6V6.6H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- 单一主对话滚动容器（杜绝多层嵌套滚动） -->
+      <div id="main-scroll" class="main-scroll" tabindex="-1">
+        <div class="timeline-column">
+          <div id="history-bar" class="history-bar" hidden></div>
+          <div id="timeline-stream" class="timeline-stream" aria-live="off"></div>
+        </div>
+        <button id="jump-bottom" class="jump-bottom" type="button" hidden aria-label="回到底部">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 4.5V15.5M10 15.5L5.5 11M10 15.5L14.5 11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>最新消息</span>
+        </button>
+      </div>
+
+      <!-- 底部状态条、交互问答停靠区与编排输入框 -->
+      <div class="bottom-dock">
+        <div class="bottom-dock-inner">
+          <div id="btw-bar" class="btw-bar" hidden></div>
+          <div id="bg-tasks-bar" class="bg-tasks-bar" hidden></div>
+          <div id="live-status-bar" class="live-status-bar" hidden></div>
+          <div id="interaction-dock" class="interaction-dock" hidden></div>
+
+          <div id="composer-wrap" class="composer-wrap" data-mobile-mode="text" data-mobile-right="more" data-voice-state="idle" data-mobile-has-text="0" data-mobile-multiline="0">
+            <div id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令" hidden></div>
+            <div id="telemetry-backdrop" class="telemetry-backdrop" hidden></div>
+            <div id="telemetry-popover" class="telemetry-popover" role="dialog" aria-label="性能指标详情" hidden></div>
+            <div id="voice-hold-hud" class="voice-hold-hud" role="status" aria-live="polite" hidden>
+              <span class="voice-hold-waves" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+              <span class="voice-hold-timer">0:00</span>
+              <span class="voice-hold-hint">松开转文字 · 上滑取消</span>
+            </div>
+            <div id="composer-references" class="composer-refs" hidden></div>
+            <div id="composer-attachments" class="composer-attachments" hidden></div>
+            <div class="composer-main-bar">
+              <button id="btn-mobile-input-toggle" class="mobile-circle-btn composer-mobile-only" type="button" title="切换文字输入" aria-label="切换文字输入">
+                <svg class="ico-keyboard" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <rect x="4" y="6.5" width="16" height="11" rx="2.2" stroke="currentColor" stroke-width="1.65"/>
+                  <path d="M7.3 10H8.3M10.5 10H11.5M13.5 10H14.5M16.5 10H16.8M7.3 12.6H8.3M10.5 12.6H11.5M13.5 12.6H14.5M16.5 12.6H16.8M9 15H15" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+                </svg>
+                <svg class="ico-voice-wave" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="8.4" cy="12" r="1.45" fill="currentColor"/>
+                  <path d="M11.4 9.1A4.1 4.1 0 0 1 11.4 14.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                  <path d="M14.4 6.6A7.6 7.6 0 0 1 14.4 17.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+              </button>
+
+              <button id="btn-hold-talk" class="btn-hold-talk composer-mobile-only" type="button" aria-label="按住说话">
+                <span class="hold-talk-label">按住 说话</span>
+              </button>
+
+              <div class="mobile-input-bg composer-mobile-only" aria-hidden="true"></div>
+
+              <textarea id="composer-input" class="composer-input" rows="1" placeholder="向反重力发送指令…" aria-label="输入消息" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-tools-left">
+                  <button id="btn-attach" class="composer-tool-btn" type="button" title="添加图片附件">
+                    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path d="M13.8 6.8L8.2 12.4A1.9 1.9 0 0 0 10.9 15.1L16.5 9.5A3.6 3.6 0 0 0 11.4 4.4L5.6 10.2A5.3 5.3 0 0 0 13.1 17.7L17.4 13.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <input id="file-input" type="file" accept="image/*" multiple hidden>
+
+                  <button id="btn-slash" class="composer-tool-btn composer-slash-btn" type="button" title="插入斜杠命令 (/)" aria-label="插入斜杠命令" aria-haspopup="listbox" aria-expanded="false" aria-controls="slash-menu">
+                    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3.4" stroke="currentColor" stroke-width="1.45" opacity="0.58"/>
+                      <path d="M11.7 6.3L8.3 13.7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+
+                  <button id="btn-composer-settings" class="composer-pill composer-settings-pill" type="button" title="选择模型、思考档位与权限模式" aria-label="选择模型、思考档位与权限模式">
+                    <svg class="pill-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                      <path d="M9 2.5L11 7L15.5 9L11 11L9 15.5L7 11L2.5 9L7 7L9 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                    </svg>
+                    <span class="pill-label">模型 · 模式</span>
+                    <svg class="pill-caret" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
+
+                <div class="composer-tools-right">
+                  <div id="composer-telemetry" class="composer-telemetry" hidden aria-label="上下文与生成速度"></div>
+                  <button id="btn-voice-cancel" class="composer-tool-btn composer-voice-cancel" type="button" hidden title="取消录音" aria-label="取消录音">
+                    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+
+                  <button id="btn-voice" class="composer-tool-btn composer-voice-btn" type="button" title="语音转文字" aria-label="语音转文字" aria-pressed="false">
+                    <svg class="ico-mic" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <rect x="7.2" y="3.2" width="5.6" height="8.6" rx="2.8" stroke="currentColor" stroke-width="1.6"/>
+                      <path d="M4.8 9.6A5.2 5.2 0 0 0 15.2 9.6M10 14.8V17.2M7.6 17.2H12.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <svg class="ico-rec-stop" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <rect x="6" y="6" width="8" height="8" rx="1.8" fill="currentColor"/>
+                    </svg>
+                    <svg class="ico-rec-spin" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <circle cx="10" cy="10" r="6.4" stroke="currentColor" stroke-width="1.8" opacity="0.24"/>
+                      <path d="M10 3.6A6.4 6.4 0 0 1 16.4 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    </svg>
+                    <span class="voice-timer" hidden>0:00</span>
+                  </button>
+
+                  <button id="btn-send" class="btn-send" type="button" aria-label="发送消息" title="发送（Enter）">
+                    <svg class="ico-send" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path d="M10 15.5V4.8M10 4.8L5.5 9.3M10 4.8L14.5 9.3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <svg class="ico-stop" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <rect x="6" y="6" width="8" height="8" rx="1.6" fill="currentColor"/>
+                    </svg>
+                  </button>
+
+                  <button id="btn-mobile-more" class="mobile-circle-btn composer-mobile-only" type="button" title="更多功能" aria-label="更多功能" aria-expanded="false" aria-controls="mobile-more-drawer">
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M12 6.8V17.2M6.8 12H17.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="mobile-more-drawer" class="mobile-more-drawer" hidden aria-label="更多输入功能">
+              <div class="mobile-more-grid">
+                <button class="mobile-more-tile" type="button" data-mobile-action="attach">
+                  <span class="mobile-more-tile-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.7"/>
+                      <circle cx="9" cy="9.5" r="1.5" fill="currentColor"/>
+                      <path d="M5.5 17L10.2 12.3L13.2 15.1L15.6 12.7L18.5 16.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <span class="mobile-more-tile-title">图片附件</span>
+                  <span class="mobile-more-tile-sub">拍照或相册上传</span>
+                </button>
+                <button class="mobile-more-tile" type="button" data-mobile-action="slash">
+                  <span class="mobile-more-tile-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <rect x="4" y="4" width="16" height="16" rx="3.8" stroke="currentColor" stroke-width="1.6"/>
+                      <path d="M14.2 7.6L9.8 16.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    </svg>
+                  </span>
+                  <span class="mobile-more-tile-title">斜杠命令</span>
+                  <span class="mobile-more-tile-sub">插入 / 快捷命令</span>
+                </button>
+                <button class="mobile-more-tile" type="button" data-mobile-action="voice-dictate">
+                  <span class="mobile-more-tile-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <rect x="9" y="3.8" width="6" height="10" rx="3" stroke="currentColor" stroke-width="1.7"/>
+                      <path d="M5.8 11.4A6.2 6.2 0 0 0 18.2 11.4M12 17.6V20.4M9.2 20.4H14.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <span class="mobile-more-tile-title">实时语音</span>
+                  <span class="mobile-more-tile-sub">边说边转文字</span>
+                </button>
+                <button class="mobile-more-tile" type="button" data-mobile-action="settings">
+                  <span class="mobile-more-tile-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none">
+                      <path d="M12 3.5L14.5 9.5L20.5 12L14.5 14.5L12 20.5L9.5 14.5L3.5 12L9.5 9.5L12 3.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <span class="mobile-more-tile-title">模型与模式</span>
+                  <span id="mobile-more-settings-sub" class="mobile-more-tile-sub">模型 · 模式</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右侧检查器：时间轴 / 子代理 / 变更 -->
+    <aside id="inspector-drawer" class="inspector-drawer" aria-label="会话检查器">
+      <div class="inspector-header">
+        <div id="inspector-tabs" class="inspector-tabs" role="tablist" aria-label="检查器视图">
+          <button class="insp-tab is-active" type="button" role="tab" aria-selected="true" data-tab="timeline">时间轴</button>
+          <button class="insp-tab" type="button" role="tab" aria-selected="false" data-tab="subagents">子代理</button>
+          <button class="insp-tab" type="button" role="tab" aria-selected="false" data-tab="btw">侧问</button>
+          <button class="insp-tab" type="button" role="tab" aria-selected="false" data-tab="changes">变更</button>
+        </div>
+        <button id="btn-inspector-close" class="icon-btn inspector-close" type="button" data-action="close-inspector" aria-label="关闭检查器" title="关闭检查器">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+      <section id="inspector-bg-tasks-dock" class="inspector-bg-tasks-dock" aria-label="后台任务" hidden></section>
+      <section id="inspector-progress-dock" class="inspector-progress-dock" aria-label="任务进度" hidden></section>
+    </aside>
+  </div>
+
+  <!-- Swarm 协同抽屉 -->
+  <div id="swarm-drawer" class="swarm-drawer" role="dialog" aria-modal="true" aria-labelledby="swarm-drawer-title" hidden>
+    <div class="swarm-drawer-backdrop" aria-hidden="true"></div>
+    <section class="swarm-drawer-panel">
+      <header class="swarm-drawer-head">
+        <div class="swarm-drawer-head-left">
+          <span class="swarm-drawer-ico" aria-hidden="true">🐝</span>
+          <h2 id="swarm-drawer-title" class="swarm-drawer-title">Swarm 协同面板</h2>
+        </div>
+        <div class="swarm-drawer-actions">
+          <button id="btn-swarm-reload" class="icon-btn" type="button" title="刷新 Swarm 看板" aria-label="刷新 Swarm 看板">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M15.8 10A5.8 5.8 0 1 1 14 5.8M15.8 3.6V6.6H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <a id="btn-swarm-ext" class="icon-btn" href="about:blank" target="_blank" rel="noopener noreferrer" title="在新窗口打开 Swarm 看板" aria-label="在新窗口打开 Swarm 看板">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M11.2 4.2H15.8V8.8M15.6 4.4L9.2 10.8M14.5 11.4V14.4A1.4 1.4 0 0 1 13.1 15.8H5.6A1.4 1.4 0 0 1 4.2 14.4V6.9A1.4 1.4 0 0 1 5.6 5.5H8.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          <button id="btn-swarm-close" class="icon-btn" type="button" title="关闭 Swarm 看板" aria-label="关闭 Swarm 看板">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+      <div class="swarm-drawer-body">
+        <iframe id="swarm-frame" class="swarm-frame" title="Swarm UI" src="about:blank"></iframe>
+      </div>
+    </section>
+  </div>
+
+  <!-- 弹窗、灯箱与轻提示挂载点 -->
+  <div id="modal-root" class="modal-root"></div>
+  <div id="lightbox-root" class="lightbox-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="./studio-render.js" defer></script>
+  <script src="./studio-app.js" defer></script>
+</body>
+</html>

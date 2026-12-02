@@ -1,0 +1,11 @@
+{
+  "name": "antigravity-lan-bridge",
+  "displayName": "反重力 LAN 桥（手机工作台）",
+  "version": "0.1.0",
+  "description": "随 Antigravity 官方 Sidecar 启动的局域网远程工作台，完整复现桌面对话、时间轴、计划与 Diff 审查，同一 Wi-Fi 内手机可直接访问与发指令。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看 LAN 桥当前端口与手机访问地址",
+    "列出最近的 Antigravity 会话并生成访问链接"
+  ]
+}

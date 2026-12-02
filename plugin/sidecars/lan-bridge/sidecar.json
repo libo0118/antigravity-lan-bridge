@@ -1,0 +1,29 @@
+{
+  "display_name": "Antigravity LAN 桥",
+  "description": "随 Antigravity 启动的局域网远程工作台（HTTP/WS + 桌面控制面板）；支持手机查看完整时间轴与发送指令，端口与凭据在 ${PLUGIN_DATA} 管理",
+  "command": "cmd.exe",
+  "args": [
+    "/c",
+    "${PLUGIN_ROOT}\\bin\\agy-bridge.cmd",
+    "serve",
+    "--data",
+    "${PLUGIN_DATA}"
+  ],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "LAN 远程桥",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "LAN 远程桥"
+      }
+    ]
+  },
+  "env": {
+    "AGY_BRIDGE_HOST": "0.0.0.0",
+    "AGY_BRIDGE_PORT": "18888",
+    "AGY_BRIDGE_ALLOW_CIDRS": "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,127.0.0.1/32"
+  }
+}

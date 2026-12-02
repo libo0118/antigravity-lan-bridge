@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "lan-bridge": {
+      "command": "cmd.exe",
+      "args": [
+        "/c",
+        "${PLUGIN_ROOT}\\bin\\agy-bridge.cmd",
+        "mcp",
+        "--data",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

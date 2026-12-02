@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DSH 会话</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1a1a1a; --dim:#6b7280; --line:#e5e7eb; --bg:#fff; --card:#f6f7f9; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e8e8ea; --dim:#9aa0aa; --line:#26282d; --bg:#0f1012; --card:#17191d; --accent:#7aa2ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 15px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
+  header { position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:10px; padding:12px 14px; background:var(--bg); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; font-weight:600; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  header .meta { font-size:12px; color:var(--dim); }
+  button { font:inherit; padding:6px 12px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  input { font:inherit; width:100%; padding:9px 12px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  main { padding:12px; }
+  .group { margin:0 0 14px; }
+  .group h2 { font-size:12px; color:var(--dim); font-weight:500; margin:14px 2px 6px; }
+  .row { display:flex; align-items:center; gap:10px; padding:11px 12px; border-radius:12px; background:var(--card); margin-bottom:6px; }
+  .row:active { opacity:.7; }
+  .row .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .n { font-size:12px; color:var(--dim); }
+  .msg { margin:0 0 14px; }
+  .msg.user .body { display:inline-block; max-width:88%; padding:10px 13px; border-radius:16px 16px 4px 16px; background:var(--accent); color:#fff; white-space:pre-wrap; word-break:break-word; }
+  .msg.user { text-align:right; }
+  .msg.assistant .body { white-space:pre-wrap; word-break:break-word; }
+  .act { border:1px solid var(--line); border-radius:12px; background:var(--card); margin:6px 0; }
+  .act > summary { list-style:none; cursor:pointer; padding:9px 12px; font-size:13px; color:var(--dim); display:flex; gap:8px; }
+  .act > summary::-webkit-details-marker { display:none; }
+  .act pre { margin:0; padding:0 12px 11px; font-size:12.5px; white-space:pre-wrap; word-break:break-word; max-height:340px; overflow:auto; }
+  .turn { border-top:1px dashed var(--line); margin:16px 0; padding-top:8px; }
+  .empty { color:var(--dim); text-align:center; padding:40px 0; }
+  .login { max-width:320px; margin:12vh auto; display:flex; flex-direction:column; gap:10px; }
+  img.att { max-width:100%; border-radius:10px; margin:6px 0; }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" hidden>返回</button>
+  <h1 id="title">DSH 会话</h1>
+  <span class="meta" id="meta"></span>
+</header>
+<main id="root"><div class="empty">正在加载…</div></main>
+<script>
+const API = base => fetch(base, { credentials: 'same-origin', headers: { 'content-type': 'application/json' } }).then(async r => {
+  const t = await r.text();
+  let j = null; try { j = JSON.parse(t); } catch { j = { message: t.slice(0, 200) }; }
+  if (!r.ok) throw Object.assign(new Error(j.message || r.statusText), { status: r.status });
+  return j;
+});
+const root = document.getElementById('root');
+const titleEl = document.getElementById('title');
+const metaEl = document.getElementById('meta');
+const backBtn = document.getElementById('back');
+let currentId = null;
+
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = ts => { if (!ts) return ''; const d = new Date(ts); const m = (Date.now() - ts) / 60000;
+  if (m < 1) return '刚刚'; if (m < 60) return Math.round(m) + ' 分'; if (m < 1440) return Math.round(m / 60) + ' 小时'; return d.toLocaleDateString(); };
+const baseName = p => String(p || '').split(/[\\/]/).filter(Boolean).pop() || '';
+
+function loginForm(msg) {
+  root.innerHTML = `<form class="login" id="f">
+    <h2 style="margin:0 0 4px;font-size:17px">登录反重力控制台</h2>
+    <div style="color:var(--dim);font-size:13px">${esc(msg || '输入账号密码后查看 DSH 会话')}</div>
+    <input name="username" placeholder="账号" autocomplete="username">
+    <input name="password" type="password" placeholder="密码" autocomplete="current-password">
+    <button class="primary" type="submit">登录</button>
+  </form>`;
+  document.getElementById('f').onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await fetch('/remote/login', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: fd.get('username'), password: fd.get('password') }) }).then(async r => { if (!r.ok) throw new Error((await r.json()).message || '登录失败'); });
+      loadList();
+    } catch (err) { loginForm(err.message); }
+  };
+}
+
+async function loadList() {
+  currentId = null; backBtn.hidden = true; titleEl.textContent = 'DSH 会话'; metaEl.textContent = '';
+  root.innerHTML = '<div class="empty">正在加载…</div>';
+  let rows;
+  try { rows = await API('/dsh/threads'); }
+  catch (e) { return e.status === 401 ? loginForm() : (root.innerHTML = `<div class="empty">${esc(e.message)}</div>`); }
+  metaEl.textContent = rows.length + ' 个';
+  if (!rows.length) { root.innerHTML = '<div class="empty">没有会话</div>'; return; }
+  const groups = new Map();
+  for (const r of rows) { const g = r.cwd || '未分组'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(r); }
+  root.innerHTML = [...groups.entries()].map(([g, list]) => `<section class="group"><h2>${esc(g)}</h2>` +
+    list.map(r => `<div class="row" data-id="${esc(r.id)}"><span class="t">${esc(r.title)}</span><span class="n">${r.messages} 条 · ${fmt(r.updatedAt)}</span></div>`).join('') +
+    '</section>').join('');
+  root.querySelectorAll('.row').forEach(el => el.onclick = () => openThread(el.dataset.id));
+}
+
+function renderItem(m) {
+  if (m.kind === 'userMessage') {
+    const atts = (m.attachments || []).filter(a => a && /^data:image/.test(a.url || '')).slice(0, 6)
+      .map(a => `<img class="att" src="${a.url}" alt="">`).join('');
+    return `<div class="msg user"><div class="body">${esc(m.text)}</div>${atts}</div>`;
+  }
+  if (m.kind === 'agentMessage') return `<div class="msg assistant"><div class="body">${esc(m.text)}</div></div>`;
+  if (m.kind === 'reasoning') return `<details class="act"><summary>思考 · ${esc(String(m.text || '').slice(0, 40))}</summary><pre>${esc(m.text)}</pre></details>`;
+  const t = m.tool || {};
+  const name = t.name || m.kind;
+  return `<details class="act"><summary>${esc(name)}${t.input ? ' · ' + esc(String(t.input).replace(/\s+/g, ' ').slice(0, 60)) : ''}</summary><pre>${esc(t.input || '')}${t.output ? '\n\n' + esc(t.output) : ''}</pre></details>`;
+}
+
+let win = { turns: 6, messages: 400 };
+
+async function openThread(id, opts) {
+  currentId = id;
+  if (!opts || !opts.keepWin) win = { turns: 6, messages: 400 };
+  root.innerHTML = '<div class="empty">正在加载…</div>';
+  let t;
+  try { t = await API(`/dsh/threads/${encodeURIComponent(id)}?turns=${win.turns}&messages=${win.messages}`); }
+  catch (e) { root.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (!opts || !opts.keepScroll) window.scrollTo(0, 0);
+  backBtn.hidden = false; titleEl.textContent = t.title || '会话'; metaEl.textContent = baseName(t.cwd);
+  const total = t.turns.reduce((n, x) => n + x.messages.length, 0);
+  root.innerHTML = `<div class="meta" style="color:var(--dim);font-size:12px;margin-bottom:8px">${esc(t.cwd || '')} · 本屏 ${total} 条</div>` +
+    (t.hasEarlierMessages ? `<button id="earlier" style="width:100%;margin-bottom:10px">加载更早对话记录</button>` : '') +
+    t.turns.map(turn => `<section class="turn">${turn.messages.map(renderItem).join('')}</section>`).join('');
+  const eb = document.getElementById('earlier');
+  if (eb) eb.onclick = () => { win.turns *= 3; win.messages *= 3; openThread(id, { keepWin: true, keepScroll: true }); };
+  history.replaceState({ id }, '', '/dsh?thread=' + encodeURIComponent(id));
+}
+
+backBtn.onclick = () => { history.replaceState({}, '', '/dsh'); loadList(); };
+const q = new URLSearchParams(location.search).get('thread');
+if (q) openThread(q); else loadList();
+</script>
+</body>
+</html>

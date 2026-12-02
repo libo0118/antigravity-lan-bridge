@@ -1,0 +1,397 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const WEB_DIR = path.resolve(__dirname, '../../web');
+const html = fs.readFileSync(path.join(WEB_DIR, 'studio.html'), 'utf8');
+const css = fs.readFileSync(path.join(WEB_DIR, 'studio.css'), 'utf8');
+const appJs = fs.readFileSync(path.join(WEB_DIR, 'studio-app.js'), 'utf8');
+const renderJs = fs.readFileSync(path.join(WEB_DIR, 'studio-render.js'), 'utf8');
+
+function extractFunctionSource(source, fnName) {
+  const sig = `function ${fnName}(`;
+  const start = source.indexOf(sig);
+  assert.notEqual(start, -1, `未找到函数 ${fnName}`);
+  let pDepth = 0;
+  let paramsEnd = -1;
+  for (let i = start + sig.length - 1; i < source.length; i++) {
+    if (source[i] === '(') pDepth += 1;
+    else if (source[i] === ')') {
+      pDepth -= 1;
+      if (pDepth === 0) {
+        paramsEnd = i;
+        break;
+      }
+    }
+  }
+  assert.notEqual(paramsEnd, -1, `未找到参数表结尾 ${fnName}`);
+  const bodyStart = source.indexOf('{', paramsEnd);
+  assert.notEqual(bodyStart, -1, `未找到函数体 ${fnName}`);
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let escaped = false;
+  for (let i = bodyStart; i < source.length; i++) {
+    const ch = source[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === '\\') escaped = true;
+      else if (ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error(`函数 ${fnName} 大括号未闭合`);
+}
+
+test('studio.html: 已合并模型与模式按钮并新增语音按钮组，无残留旧按钮 ID', () => {
+  assert.match(html, /id="btn-composer-settings"[^>]*class="[^"]*composer-pill[^"]*composer-settings-pill[^"]*"/);
+  assert.match(html, /class="composer-tools-right"/);
+  assert.match(html, /id="btn-voice-cancel"[^>]*hidden/);
+  assert.match(html, /id="btn-voice"[^>]*class="[^"]*composer-voice-btn[^"]*"/);
+  assert.match(html, /class="ico-mic"/);
+  assert.match(html, /class="ico-rec-stop"/);
+  assert.match(html, /class="ico-rec-spin"/);
+  assert.match(html, /class="voice-timer"[^>]*hidden/);
+  for (const id of [
+    'btn-mobile-input-toggle',
+    'btn-hold-talk',
+    'btn-mobile-more',
+    'mobile-more-drawer',
+    'voice-hold-hud',
+    'mobile-more-settings-sub',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `studio.html 缺少 id="${id}"`);
+  }
+  for (const attr of [
+    'data-voice-state="idle"',
+    'data-mobile-has-text="0"',
+    'data-mobile-multiline="0"',
+    'data-mobile-action="attach"',
+    'data-mobile-action="slash"',
+    'data-mobile-action="voice-dictate"',
+    'data-mobile-action="settings"',
+  ]) {
+    assert.ok(html.includes(attr), `studio.html 缺少 ${attr}`);
+  }
+  assert.doesNotMatch(html, /id="btn-model"/);
+  assert.doesNotMatch(html, /id="btn-mode"/);
+});
+
+test('studio.css: 包含 4 列微信布局、满宽输入、绿麦呼吸样式与合并弹窗样式，无残留旧 ID 选择器', () => {
+  for (const token of [
+    '.composer-tools-right',
+    '.composer-settings-pill',
+    '.composer-voice-btn.is-recording',
+    '.composer-voice-btn.is-transcribing',
+    '.composer-voice-cancel',
+    '.settings-modal-section',
+    '.settings-mode-grid',
+    '.composer-main-bar',
+    '.btn-hold-talk',
+    '.voice-hold-hud',
+    '.mobile-more-drawer',
+    '[data-mobile-mode="voice"]',
+    '[data-mobile-mode="text"]',
+    '[data-mobile-right="more"]',
+    '[data-mobile-right="send"]',
+    '[data-mobile-has-text="1"][data-voice-state="idle"] #btn-voice',
+    '#07c160',
+    'touch-action: none;',
+    '-webkit-user-select: none;',
+    '-webkit-touch-callout: none;',
+  ]) {
+    assert.ok(css.includes(token), `studio.css 缺少 ${token}`);
+  }
+  assert.doesNotMatch(css, /#btn-model\b/);
+  assert.doesNotMatch(css, /#btn-mode\b/);
+  assert.doesNotMatch(css, /data-mobile-right="send"[^}]*#btn-mobile-more/);
+  assert.match(css, /grid-template-columns:\s*36px minmax\(0,\s*1fr\) 36px auto;/);
+  assert.match(css, /#btn-slash,\s*#btn-voice-cancel\s*\{\s*display:\s*none;/);
+  assert.match(css, /#btn-mobile-more\s*\{[^}]*grid-column:\s*3\b/);
+  assert.match(css, /#btn-send\s*\{[^}]*grid-column:\s*4\b/);
+  assert.match(css, /\.composer-input\s*\{[^}]*grid-column:\s*2\b/);
+  assert.match(css, /#btn-voice\s*\{[^}]*grid-column:\s*2\b[^}]*width:\s*26px;\s*height:\s*26px;/);
+  assert.match(css, /#btn-voice\.is-recording\s*\{[^}]*width:\s*26px;\s*height:\s*26px;/);
+  assert.match(css, /html,\s*body\s*\{[^}]*-webkit-text-size-adjust:\s*100%;[^}]*text-size-adjust:\s*100%;/);
+});
+
+test('studio-app.js 与 studio-render.js: 语法有效、无残留旧按钮绑定且使用原生 fetch 请求 /ai/api/asr', () => {
+  assert.doesNotThrow(() => new vm.Script(appJs, { filename: 'studio-app.js' }));
+  assert.doesNotMatch(renderJs, /btn-model|btn-mode/);
+  assert.doesNotMatch(appJs, /['"]btn-model['"]|['"]btn-mode['"]/);
+  assert.doesNotMatch(appJs, /\bopenModelPickerModal\b|\bopenModePickerModal\b/);
+
+  for (const sym of [
+    'function openComposerSettingsModal(',
+    'function openNewChatModal(',
+    'function encodeWav16k(',
+    'function toggleVoiceRecording(',
+    'function cancelVoiceRecording(',
+    'function stopAndTranscribeVoice(',
+  ]) {
+    assert.ok(appJs.includes(sym), `studio-app.js 缺少 ${sym}`);
+  }
+
+  assert.match(appJs, /fetch\(\s*['"]\/ai\/api\/asr['"]/);
+  assert.match(appJs, /fetch\(\s*`\/ai\/api\/asr\/stream\?/);
+  assert.doesNotMatch(appJs, /apiFetch\(\s*[^)]*\/ai\/api\/asr/);
+  assert.doesNotMatch(appJs, /withBase\(\s*['"`]\/ai\/api\/asr/);
+  assert.ok(appJs.includes('function applyLiveVoiceText('), 'studio-app.js 缺少 applyLiveVoiceText');
+  assert.ok(appJs.includes('VOICE_STREAM_INTERVAL_MS = 1100'), 'studio-app.js 缺少 VOICE_STREAM_INTERVAL_MS');
+});
+
+test('encodeWav16k: 正确将 48kHz Float32 PCM 重采样并封装为 16kHz 单声道 16-bit WAV', async () => {
+  const fnSrc = extractFunctionSource(appJs, 'encodeWav16k');
+  const ctx = { VOICE_TARGET_SAMPLE_RATE: 16000, Blob, ArrayBuffer, DataView, Float32Array, Math, Number, Array };
+  const encodeWav16k = vm.runInNewContext(`(${fnSrc})`, ctx);
+
+  const sr = 48000;
+  const total = sr / 2; // 0.5 秒 -> 16kHz 应为 8000 采样点
+  const c1 = new Float32Array(total / 2);
+  const c2 = new Float32Array(total / 2);
+  for (let i = 0; i < total; i++) {
+    const val = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.6;
+    if (i < c1.length) c1[i] = val;
+    else c2[i - c1.length] = val;
+  }
+
+  const blob = encodeWav16k([c1, c2], sr);
+  assert.equal(blob.type, 'audio/wav');
+  const buf = Buffer.from(await blob.arrayBuffer());
+  assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(buf.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(buf.toString('ascii', 12, 16), 'fmt ');
+  assert.equal(buf.toString('ascii', 36, 40), 'data');
+  assert.equal(buf.readUInt32LE(16), 16); // PCM fmt chunk size
+  assert.equal(buf.readUInt16LE(20), 1);  // PCM format
+  assert.equal(buf.readUInt16LE(22), 1);  // mono
+  assert.equal(buf.readUInt32LE(24), 16000); // sampleRate
+  assert.equal(buf.readUInt32LE(28), 32000); // byteRate
+  assert.equal(buf.readUInt16LE(32), 2);  // blockAlign
+  assert.equal(buf.readUInt16LE(34), 16); // bitsPerSample
+
+  const dataLen = buf.readUInt32LE(40);
+  assert.equal(dataLen, 8000 * 2);
+  assert.equal(buf.length, 44 + dataLen);
+  assert.equal(buf.readUInt32LE(4), 36 + dataLen);
+
+  let peak = 0;
+  for (let p = 44; p < buf.length; p += 2) {
+    peak = Math.max(peak, Math.abs(buf.readInt16LE(p)));
+  }
+  assert.ok(peak > 15000 && peak <= 22000, `期望正弦波峰值在合理范围内，实际 ${peak}`);
+
+  // 边界值与空数组校验
+  const clipped = Buffer.from(await encodeWav16k([new Float32Array([2.5, -3.0, Number.NaN, 0])], 16000).arrayBuffer());
+  assert.equal(clipped.readInt16LE(44), 32767);
+  assert.equal(clipped.readInt16LE(46), -32768);
+  assert.equal(clipped.readInt16LE(48), 0);
+  assert.equal(clipped.readInt16LE(50), 0);
+
+  const empty = Buffer.from(await encodeWav16k([], 48000).arrayBuffer());
+  assert.equal(empty.length, 44);
+  assert.equal(empty.readUInt32LE(40), 0);
+});
+
+test('shortPermissionLabel 与 shortModelName: 紧凑文案去掉冗余“模式”并缩写 Orchestrator', () => {
+  const permSrc = extractFunctionSource(appJs, 'shortPermissionLabel');
+  const modelSrc = extractFunctionSource(appJs, 'shortModelName');
+  const ctx = {
+    PERM_MAP: {
+      'read-only': { label: '请求审查' },
+      auto: { label: '自动' },
+      'auto-decide': { label: '自动决策' },
+      'full-access': { label: '极速模式' },
+      plan: { label: '规划模式' },
+    },
+    S: { thread: null },
+    findModelMeta: id => (id === 'orch' ? { model_display_name: 'Orchestrator · New' } : null),
+    cleanModelDisplay: s => String(s || '').replace(/\s*·\s*(New|Notice)$/i, '').trim(),
+  };
+  const shortPermissionLabel = vm.runInNewContext(`(${permSrc})`, ctx);
+  const shortModelName = vm.runInNewContext(`(${modelSrc})`, ctx);
+
+  assert.equal(shortPermissionLabel('full-access'), '极速');
+  assert.equal(shortPermissionLabel('plan'), '规划');
+  assert.equal(shortPermissionLabel('auto-decide'), '自动决策');
+  assert.equal(shortModelName('orch'), 'Orch');
+});
+
+test('手机端仿微信交互与 P3 直连前置校验: startVoiceRecording 先检 isAiHubEmbed 且具备按住说话完整手势', () => {
+  const startSrc = extractFunctionSource(appJs, 'startVoiceRecording');
+  const idxEmbed = startSrc.indexOf('!isAiHubEmbed()');
+  const idxMedia = startSrc.indexOf('navigator.mediaDevices');
+  const idxGetUm = startSrc.indexOf('getUserMedia');
+  assert.notEqual(idxEmbed, -1, 'startVoiceRecording 缺少 !isAiHubEmbed() 校验');
+  assert.notEqual(idxMedia, -1, 'startVoiceRecording 缺少 navigator.mediaDevices 校验');
+  assert.ok(idxEmbed < idxMedia && idxEmbed < idxGetUm, 'P3 校验 !isAiHubEmbed() 必须位于 getUserMedia / mediaDevices 之前');
+
+  for (const token of [
+    "matchMedia('(max-width: 860px)')",
+    'function setMobileInputMode(',
+    'function setMobileMoreOpen(',
+    'function syncMobileComposerUi(',
+    'setPointerCapture',
+    '> 52',
+    '< 250',
+    '说话时间太短',
+    'switchToTextOnResult: true',
+    "$('btn-hold-talk')",
+    "$('btn-mobile-input-toggle')",
+    "$('btn-mobile-more')",
+    'VOICE_HOLD_TAIL_MS = 180',
+    'echoCancellation: false',
+    'createScriptProcessor(2048, 1, 1)',
+    'holdFinishing',
+    'tailTimer',
+  ]) {
+    assert.ok(appJs.includes(token), `studio-app.js 缺少 ${token}`);
+  }
+});
+
+test('encodeWav16k 抗混叠抑制: 48kHz 12kHz 高频强衰减 (<5%) 且 440Hz 语音通带保真', async () => {
+  const fnSrc = extractFunctionSource(appJs, 'encodeWav16k');
+  const ctx = { VOICE_TARGET_SAMPLE_RATE: 16000, Blob, ArrayBuffer, DataView, Float32Array, Math, Number, Array };
+  const encodeWav16k = vm.runInNewContext(`(${fnSrc})`, ctx);
+
+  const sr = 48000;
+  const total = sr / 2; // 0.5 秒
+  const amp = 0.8;
+  const sig12k = new Float32Array(total);
+  const sig440 = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    sig12k[i] = Math.sin((2 * Math.PI * 12000 * i) / sr) * amp;
+    sig440[i] = Math.sin((2 * Math.PI * 440 * i) / sr) * amp;
+  }
+
+  const measureWav = async sig => {
+    const buf = Buffer.from(await encodeWav16k([sig], sr).arrayBuffer());
+    const dataLen = buf.readUInt32LE(40);
+    const n = dataLen / 2;
+    assert.equal(n, 8000);
+    let sq = 0;
+    let peak = 0;
+    for (let i = 0; i < n; i++) {
+      const v = buf.readInt16LE(44 + i * 2) / 32768;
+      sq += v * v;
+      if (i >= 16 && i < n - 16) peak = Math.max(peak, Math.abs(v));
+    }
+    return { rms: Math.sqrt(sq / n), peak };
+  };
+
+  const inRms = amp / Math.SQRT2;
+  const res12k = await measureWav(sig12k);
+  const res440 = await measureWav(sig440);
+
+  assert.ok(res12k.rms < amp * 0.05 && res12k.peak < amp * 0.05,
+    `12kHz 混叠信号应衰减至 <5% (amp=${amp})，实际 rms=${res12k.rms.toFixed(5)}, peak=${res12k.peak.toFixed(5)}`);
+  assert.ok(res440.rms > inRms * 0.95 && res440.rms < inRms * 1.05,
+    `440Hz 通带信号应保持不衰减 (inRms=${inRms.toFixed(4)})，实际 rms=${res440.rms.toFixed(4)}`);
+});
+
+test('applyLiveVoiceText: 实时整段回改前文并在用户手动编辑后保留改动不覆盖', () => {
+  const joinSrc = extractFunctionSource(appJs, 'smartJoinVoiceText');
+  const applySrc = extractFunctionSource(appJs, 'applyLiveVoiceText');
+  const inp = {
+    value: 'Hello',
+    scrollHeight: 60,
+    scrollTop: 0,
+    caret: 5,
+    setSelectionRange(a, b) { this.caret = b; },
+  };
+  const S = {
+    voice: {
+      anchorPrefix: 'Hello',
+      anchorSuffix: '',
+      lastAppliedValue: 'Hello',
+    },
+  };
+  const ctx = {
+    S,
+    $: id => (id === 'composer-input' ? inp : null),
+    isReadonly: () => false,
+    autoGrowInput: () => {},
+    saveCurrentDraft: () => {},
+    syncComposerState: () => {},
+    syncVoiceUi: () => {},
+  };
+  const applyLiveVoiceText = vm.runInNewContext(`${joinSrc}\n(${applySrc})`, ctx);
+
+  applyLiveVoiceText('JSON配置');
+  assert.equal(inp.value, 'Hello JSON配置');
+  assert.equal(inp.scrollTop, 60);
+
+  // 后文修正前文：整段替换旧实时文本
+  applyLiveVoiceText('JSON 格式配置与 JS 脚本');
+  assert.equal(inp.value, 'Hello JSON 格式配置与 JS 脚本');
+
+  // 用户听写中途手动修改输入框：保留手动内容，锚点移至末尾
+  inp.value = '手动改写前缀';
+  applyLiveVoiceText('补充内容');
+  assert.equal(inp.value, '手动改写前缀补充内容');
+});
+
+test('折叠屏大屏常驻侧边栏: 解耦 640px 抽屉与 860px 触控输入栏，支持 641-960px 212px 固定栏与可选折叠态', () => {
+  assert.match(css, /@media \(min-width:\s*641px\) and \(max-width:\s*960px\)\s*\{[^}]*--sidebar-w:\s*212px;/);
+  assert.match(css, /@media \(min-width:\s*641px\)\s*\{[^}]*body\.sidebar-collapsed \.app-shell/);
+  assert.match(css, /body\.sidebar-collapsed \.sidebar\s*\{\s*display:\s*none;/);
+  assert.match(css, /@media \(max-width:\s*640px\)\s*\{[\s\S]*?\.sidebar\s*\{[^}]*position:\s*fixed;/);
+
+  const m860Start = css.indexOf('@media (max-width: 860px)');
+  const m640Start = css.indexOf('@media (max-width: 640px)');
+  const mFoldStart = css.indexOf('@media (min-width: 641px) and (max-width: 960px)');
+  assert.ok(m860Start !== -1 && m640Start > m860Start, '应先定义 860px 再定义 640px 媒体查询');
+  assert.ok(mFoldStart > m860Start, '折叠屏 641-960px 紧凑侧边栏规则必须位于 860px 区块之后以覆盖抽屉字号');
+  assert.match(css, /\.btn-icon-text\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/);
+  const foldBlock = css.slice(mFoldStart);
+  assert.match(foldBlock, /\.sidebar-search\s*\{[^}]*font-size:\s*12\.2px;/);
+  assert.match(foldBlock, /\.thread-item\s*\{[^}]*font-size:\s*12px;/);
+  assert.match(foldBlock, /\.sidebar-footer-btn\s*\{[^}]*height:\s*32px;/);
+  assert.match(foldBlock, /\.sidebar \.thread-sub-badge\s*\{[^}]*font-size:\s*10px;/);
+  assert.match(foldBlock, /\.sidebar \.proj-more-btn\s*\{[^}]*font-size:\s*11\.5px;/);
+  const m860Block = css.slice(m860Start, m640Start);
+  assert.doesNotMatch(m860Block, /\.sidebar\s*\{[^}]*position:\s*fixed;/, '860px 区块不得包含侧边栏抽屉化规则');
+
+  assert.ok(appJs.includes('function isSidebarDrawerLayout('), 'studio-app.js 缺少 isSidebarDrawerLayout');
+  assert.ok(appJs.includes('function setSidebarCollapsed('), 'studio-app.js 缺少 setSidebarCollapsed');
+  assert.ok(appJs.includes('agy_sidebar_collapsed'), 'studio-app.js 缺少折叠状态持久化键');
+  assert.match(appJs, /function isSidebarDrawerLayout\(\)\s*\{\s*return window\.innerWidth <= 640;/);
+});
+
+test('实时语音失焦与外部交互立即打断停麦: 覆盖 interruptLiveVoiceRecording、immediate、blur 与 pointerdown', () => {
+  assert.ok(appJs.includes('function interruptLiveVoiceRecording('), '缺少 interruptLiveVoiceRecording');
+  assert.ok(appJs.includes('stopAndTranscribeVoice({ immediate: true })'), '缺少 immediate: true 立即停麦调用');
+  const finSrc = extractFunctionSource(appJs, 'finalizeLiveVoiceStream');
+  assert.match(finSrc, /opts && opts\.immediate/, 'finalizeLiveVoiceStream 应支持 opts.immediate 跳过尾音等待');
+  assert.match(appJs, /inp\.addEventListener\('blur'[\s\S]*?relatedTarget[\s\S]*?interruptLiveVoiceRecording/);
+  assert.match(appJs, /document\.addEventListener\('pointerdown'[\s\S]*?#btn-voice,\s*#composer-input,\s*#btn-send[\s\S]*?interruptLiveVoiceRecording/);
+  assert.match(appJs, /window\.addEventListener\('blur'[\s\S]*?interruptLiveVoiceRecording/);
+  const visSrc = extractFunctionSource(appJs, 'handleVisibilityStateChange');
+  assert.ok(visSrc.includes('interruptLiveVoiceRecording()'), 'handleVisibilityStateChange 不可见时应打断停麦');
+});

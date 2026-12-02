@@ -1,0 +1,2327 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#FAF9F7" id="meta-theme-color">
+  <title>Antigravity LAN 远程桥</title>
+  <style>
+    /* Atelier Daylight (Light) & Obsidian Studio (Dark) */
+    :root {
+      color-scheme: light;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --bg-canvas: #FAF9F7;
+      --bg-surface: #FFFFFF;
+      --bg-subtle: #F4F3EF;
+      --bg-hover: rgba(15, 23, 42, 0.045);
+      --bg-active: rgba(79, 70, 229, 0.085);
+
+      --border: rgba(15, 23, 42, 0.085);
+      --border-strong: rgba(15, 23, 42, 0.16);
+
+      --fg: #18181B;
+      --fg-secondary: #52525B;
+      --fg-muted: #71717A;
+      --fg-faint: #9CA3AF;
+
+      --accent: #4F46E5;
+      --accent-hover: #4338CA;
+      --accent-fg: #FFFFFF;
+      --accent-soft: rgba(79, 70, 229, 0.085);
+      --accent-border: rgba(79, 70, 229, 0.24);
+
+      --ok: #16A34A;
+      --ok-soft: rgba(22, 163, 74, 0.10);
+      --ok-border: rgba(22, 163, 74, 0.26);
+      --err: #DC2626;
+      --err-soft: rgba(220, 38, 38, 0.085);
+      --err-border: rgba(220, 38, 38, 0.26);
+      --warn: #D97706;
+      --warn-soft: rgba(217, 119, 6, 0.10);
+      --warn-border: rgba(217, 119, 6, 0.26);
+      --info: #2563EB;
+      --info-soft: rgba(37, 99, 235, 0.09);
+      --info-border: rgba(37, 99, 235, 0.24);
+
+      --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+    }
+
+    body[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #0F1117;
+      --bg-surface: #171A23;
+      --bg-subtle: #1D212D;
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-active: rgba(99, 102, 241, 0.16);
+
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.17);
+
+      --fg: #E4E4E7;
+      --fg-secondary: #A1A1AA;
+      --fg-muted: #7F8491;
+      --fg-faint: #585D6A;
+
+      --accent: #6366F1;
+      --accent-hover: #818CF8;
+      --accent-fg: #FFFFFF;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --accent-border: rgba(129, 140, 248, 0.34);
+      --ok: #4ADE80;
+      --ok-soft: rgba(74, 222, 128, 0.13);
+      --ok-border: rgba(74, 222, 128, 0.28);
+      --err: #F87171;
+      --err-soft: rgba(248, 113, 113, 0.13);
+      --err-border: rgba(248, 113, 113, 0.30);
+      --warn: #FBBF24;
+      --warn-soft: rgba(251, 191, 36, 0.13);
+      --warn-border: rgba(251, 191, 36, 0.28);
+      --info: #60A5FA;
+      --info-soft: rgba(96, 165, 250, 0.14);
+      --info-border: rgba(96, 165, 250, 0.28);
+
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.34);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-canvas);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    .panel-wrap {
+      width: 100%;
+      max-width: 560px;
+      margin: 0 auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-xs);
+      padding: 12px;
+      min-width: 0;
+    }
+
+    .panel-header {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding: 12px;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-icon svg { width: 15px; height: 15px; }
+    .title-group { min-width: 0; }
+
+    .panel-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .refresh-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg-secondary);
+      border-radius: var(--radius-sm);
+      padding: 5px 9px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .refresh-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--fg); }
+    .refresh-btn:active { transform: translateY(0.5px); }
+    .refresh-btn svg { width: 13px; height: 13px; transition: transform 0.2s ease; }
+    .refresh-btn.is-spinning svg { animation: spin 0.7s linear infinite; }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.84); }
+    }
+
+    .meta-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 550;
+      line-height: 1.45;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg-secondary);
+      white-space: nowrap;
+    }
+
+    .badge.is-ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+    .badge.is-err { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
+    .badge.is-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .badge.is-mono { font-family: var(--font-mono); font-size: 10.8px; }
+
+    .dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .dot.is-pulse { animation: pulse 1.6s ease-in-out infinite; }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--fg-secondary);
+      letter-spacing: 0.01em;
+    }
+
+    .section-hint {
+      font-size: 11px;
+      color: var(--fg-muted);
+      white-space: nowrap;
+    }
+    .lan-pills {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 11px;
+    }
+
+    .lan-pill {
+      appearance: none;
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      font: inherit;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .lan-pill:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .lan-pill.is-active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    .lan-pill-ip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lan-pill-tag {
+      font-size: 10.5px;
+      font-weight: 550;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--fg-secondary);
+    }
+
+    .lan-pill-tag.is-preferred {
+      background: var(--ok-soft);
+      border-color: var(--ok-border);
+      color: var(--ok);
+    }
+
+    .lan-pill-tag.is-tun {
+      background: var(--warn-soft);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+
+    .lan-pill-tag.is-public {
+      background: var(--info-soft);
+      border-color: var(--info-border);
+      color: var(--info);
+    }
+
+    .qr-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .qr-frame {
+      width: 176px;
+      height: 176px;
+      padding: 8px;
+      border-radius: var(--radius-md);
+      background: #FFFFFF;
+      border: 1px solid rgba(15, 23, 42, 0.10);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-frame svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+      shape-rendering: crispEdges;
+    }
+
+    .qr-fallback {
+      font-size: 11px;
+      color: #52525B;
+      text-align: center;
+      padding: 8px;
+    }
+    .copy-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px 6px 10px;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+
+    .copy-url {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--fg);
+      word-break: break-all;
+      line-height: 1.35;
+      min-width: 0;
+    }
+
+    .btn-copy {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--fg);
+      border-radius: var(--radius-sm);
+      padding: 4px 9px;
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+
+    .btn-copy:hover { background: var(--bg-hover); }
+    .btn-copy.is-copied {
+      background: var(--ok-soft);
+      border-color: var(--ok-border);
+      color: var(--ok);
+    }
+
+    .action-stack {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      background: var(--accent);
+      color: var(--accent-fg);
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: background 0.15s ease;
+    }
+
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+    .subroutes {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .subroute-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--fg-secondary);
+      text-decoration: none;
+      font-size: 11.5px;
+      font-weight: 500;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .subroute-link:hover { background: var(--bg-hover); color: var(--fg); border-color: var(--border-strong); }
+    .subroute-link code { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-muted); }
+    .diag-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .diag-item {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 10px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .diag-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .diag-label {
+      font-size: 11px;
+      color: var(--fg-muted);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .diag-pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+      color: var(--fg-muted);
+      background: var(--bg-surface);
+    }
+
+    .diag-pill.is-ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+    .diag-pill.is-err { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
+    .diag-pill.is-info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+
+    .diag-value {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .diag-sub {
+      font-size: 11px;
+      color: var(--fg-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .thread-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .thread-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 8px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      text-decoration: none;
+      color: inherit;
+      min-width: 0;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .thread-item:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+
+    .thread-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-top: 5px;
+      flex-shrink: 0;
+      background: var(--fg-faint);
+    }
+
+    .thread-dot.is-running {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+      animation: pulse 1.5s ease-in-out infinite;
+    }
+
+    .thread-body { flex: 1; min-width: 0; }
+
+    .thread-title {
+      font-size: 12.5px;
+      font-weight: 550;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .thread-meta {
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--fg-muted);
+    }
+
+    .thread-proj {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .thread-time { flex-shrink: 0; }
+
+    .empty-note, .err-banner {
+      border-radius: var(--radius-md);
+      padding: 9px 11px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .empty-note {
+      background: var(--bg-subtle);
+      border: 1px dashed var(--border-strong);
+      color: var(--fg-muted);
+      text-align: center;
+    }
+
+    .err-banner {
+      background: var(--err-soft);
+      border: 1px solid var(--err-border);
+      color: var(--err);
+    }
+
+    /* 安全管理手风琴区块 */
+    .sec-acc { padding: 0; overflow: hidden; }
+
+    .sec-acc-head {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 11px 12px;
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.14s ease;
+    }
+
+    .sec-acc-head::-webkit-details-marker { display: none; }
+    .sec-acc-head:hover { background: var(--bg-hover); }
+
+    .sec-acc-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .sec-acc-ico {
+      width: 15px;
+      height: 15px;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .sec-acc-title {
+      font-size: 12.5px;
+      font-weight: 650;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sec-acc-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .sec-acc-chevron {
+      width: 14px;
+      height: 14px;
+      color: var(--fg-muted);
+      transition: transform 0.16s ease;
+    }
+
+    .sec-acc[open] .sec-acc-chevron { transform: rotate(180deg); }
+
+    .sec-acc-body {
+      border-top: 1px solid var(--border);
+      padding: 11px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .badge.is-warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+    .badge.is-info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+
+    .form-stack { display: flex; flex-direction: column; gap: 7px; }
+    .form-row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .field-label { font-size: 11px; color: var(--fg-muted); font-weight: 550; }
+
+    .ctrl-input, .ctrl-select {
+      width: 100%;
+      min-width: 0;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      font: inherit;
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .ctrl-input:focus, .ctrl-select:focus {
+      border-color: var(--accent);
+      background: var(--bg-surface);
+    }
+
+    .ctrl-input.is-mono { font-family: var(--font-mono); letter-spacing: 0.08em; }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--fg-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .check-row input[type="checkbox"] {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+    .btn-sm {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--fg);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+    }
+
+    .btn-sm:hover:not(:disabled) { background: var(--bg-hover); }
+    .btn-sm:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sm.is-full { width: 100%; }
+    .btn-sm.is-flex { flex: 1 1 110px; }
+
+    .btn-sm.is-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+    }
+    .btn-sm.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+
+    .btn-sm.is-danger {
+      background: var(--err-soft);
+      border-color: var(--err-border);
+      color: var(--err);
+    }
+    .btn-sm.is-danger.is-armed {
+      background: var(--err);
+      border-color: var(--err);
+      color: #FFFFFF;
+    }
+
+    .btn-sm.is-warn.is-armed {
+      background: var(--warn);
+      border-color: var(--warn);
+      color: #FFFFFF;
+    }
+
+    .reveal-card {
+      border-radius: var(--radius-md);
+      border: 1px solid var(--warn-border);
+      background: var(--warn-soft);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .reveal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--warn);
+    }
+
+    .reveal-qr {
+      width: 144px;
+      height: 144px;
+      margin: 0 auto;
+      padding: 7px;
+      border-radius: var(--radius-sm);
+      background: #FFFFFF;
+      border: 1px solid rgba(15, 23, 42, 0.12);
+    }
+
+    .reveal-qr svg { width: 100%; height: 100%; display: block; shape-rendering: crispEdges; }
+
+    .reveal-note { font-size: 11px; color: var(--fg-secondary); line-height: 1.4; }
+
+    .key-list { display: flex; flex-direction: column; gap: 6px; }
+
+    .key-item {
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .key-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .key-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .key-name { font-size: 12px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .key-prefix { font-family: var(--font-mono); font-size: 10.8px; color: var(--fg-muted); flex-shrink: 0; }
+    .key-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+    .key-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--fg-muted);
+      flex-wrap: wrap;
+    }
+
+    .totp-qr-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .totp-qr-frame {
+      width: 168px;
+      height: 168px;
+      padding: 8px;
+      border-radius: var(--radius-md);
+      background: #FFFFFF;
+      border: 1px solid rgba(15, 23, 42, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .totp-qr-frame svg { width: 100%; height: 100%; display: block; shape-rendering: crispEdges; }
+    .totp-verify-row { display: flex; gap: 6px; align-items: stretch; flex-wrap: wrap; }
+    .totp-verify-row .ctrl-input { flex: 1 1 120px; text-align: center; font-size: 13px; font-weight: 600; }
+
+    .switch-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 9px;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+
+    .switch-info { min-width: 0; flex: 1; }
+    .switch-title { font-size: 12px; font-weight: 600; color: var(--fg); }
+    .switch-desc { font-size: 11px; color: var(--fg-muted); margin-top: 2px; line-height: 1.38; }
+
+    .switch-ctrl {
+      appearance: none;
+      position: relative;
+      width: 36px;
+      height: 20px;
+      margin: 2px 0 0;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+
+    .switch-ctrl::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--fg-muted);
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+
+    .switch-ctrl:checked {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .switch-ctrl:checked::after {
+      transform: translateX(16px);
+      background: #FFFFFF;
+    }
+
+    .switch-ctrl:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 9px;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+
+    .kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+
+    .kv-k { color: var(--fg-muted); flex-shrink: 0; }
+    .kv-v { font-family: var(--font-mono); font-size: 11px; color: var(--fg); word-break: break-all; text-align: right; }
+
+    .inline-msg {
+      border-radius: var(--radius-sm);
+      padding: 6px 8px;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    .inline-msg.is-ok { background: var(--ok-soft); border: 1px solid var(--ok-border); color: var(--ok); }
+    .inline-msg.is-err { background: var(--err-soft); border: 1px solid var(--err-border); color: var(--err); }
+  </style>
+  <script src="/preload.js" onerror="void 0"></script>
+</head>
+<body>
+  <main class="panel-wrap">
+    <!-- ① 顶部状态头 -->
+    <header class="card panel-header" aria-label="服务运行状态">
+      <div class="header-top">
+        <div class="brand-row">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+              <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+              <circle cx="12" cy="19.5" r="1"/>
+            </svg>
+          </div>
+          <div class="title-group">
+            <h1 class="panel-title">Antigravity LAN 远程桥</h1>
+          </div>
+        </div>
+        <button id="btn-refresh" class="refresh-btn" type="button" title="立即刷新状态">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/>
+            <path d="M16.5 3.8v3.4h-3.4"/>
+          </svg>
+          <span>刷新</span>
+        </button>
+      </div>
+      <div class="meta-badges">
+        <span id="badge-status" class="badge"><span class="dot"></span><span>检测中…</span></span>
+        <span id="badge-managed" class="badge">托管状态待获取</span>
+        <span id="badge-port" class="badge is-mono">:-</span>
+        <span id="badge-pid" class="badge is-mono">PID -</span>
+        <span id="badge-uptime" class="badge">运行时长 -</span>
+      </div>
+    </header>
+    <div id="err-banner" class="err-banner" role="alert" hidden></div>
+
+    <!-- ② 手机访问与离线 QR Code 二维码卡片 -->
+    <section class="card" aria-label="手机扫码访问">
+      <div class="section-head">
+        <h2 class="section-title">手机访问与扫码</h2>
+        <span id="qr-meta" class="section-hint">离线生成</span>
+      </div>
+      <div id="lan-pills" class="lan-pills" role="radiogroup" aria-label="选择局域网地址"></div>
+      <div class="qr-stage">
+        <div id="qr-frame" class="qr-frame" aria-label="局域网访问二维码">
+          <div class="qr-fallback">等待地址…</div>
+        </div>
+        <div class="copy-row">
+          <span id="selected-url" class="copy-url">—</span>
+          <button id="btn-copy" class="btn-copy" type="button">复制链接</button>
+        </div>
+        <div class="action-stack">
+          <a id="btn-open-studio" class="btn-primary" href="/" target="_blank" rel="noopener">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 3.5h5.5V9"/>
+              <path d="M9.5 10.5L16.5 3.5"/>
+              <path d="M15.5 11.5v4a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 15.5V6A1.5 1.5 0 0 1 4.5 4.5h4"/>
+            </svg>
+            <span>在浏览器打开工作台</span>
+          </a>
+          <div class="subroutes">
+            <a id="link-classic" class="subroute-link" href="/classic" target="_blank" rel="noopener">经典版 <code>/classic</code></a>
+            <a id="link-dsh" class="subroute-link" href="/dsh" target="_blank" rel="noopener">DSH 视图 <code>/dsh</code></a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ③ 运行诊断网格（2×2） -->
+    <section class="card" aria-label="运行诊断">
+      <div class="section-head">
+        <h2 class="section-title">运行诊断</h2>
+        <span id="diag-updated" class="section-hint">每 10 秒自动更新</span>
+      </div>
+      <div id="diag-grid" class="diag-grid">
+        <div class="diag-item">
+          <div class="diag-top"><span class="diag-label">语言服务</span><span id="diag-ls-pill" class="diag-pill">-</span></div>
+          <div id="diag-ls-val" class="diag-value">-</div>
+          <div id="diag-ls-sub" class="diag-sub">检测中</div>
+        </div>
+        <div class="diag-item">
+          <div class="diag-top"><span class="diag-label">系统代理</span><span id="diag-proxy-pill" class="diag-pill">-</span></div>
+          <div id="diag-proxy-val" class="diag-value">-</div>
+          <div id="diag-proxy-sub" class="diag-sub">检测中</div>
+        </div>
+        <div class="diag-item">
+          <div class="diag-top"><span class="diag-label">登录账号</span><span class="diag-pill is-info">密码鉴权</span></div>
+          <div id="diag-auth-val" class="diag-value">-</div>
+          <div id="diag-auth-sub" class="diag-sub">仅展示用户名</div>
+        </div>
+        <div class="diag-item">
+          <div class="diag-top"><span class="diag-label">活跃会话</span><span id="diag-sess-pill" class="diag-pill">设备</span></div>
+          <div id="diag-sess-val" class="diag-value">0 个会话</div>
+          <div id="diag-sess-sub" class="diag-sub">远程连接数</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ③-A TOTP 两步验证（默认展开） -->
+    <details id="acc-totp" class="card sec-acc" open>
+      <summary class="sec-acc-head">
+        <span class="sec-acc-left">
+          <svg class="sec-acc-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="9" width="12" height="8" rx="2"/><path d="M7 9V6.5a3 3 0 0 1 6 0V9"/>
+          </svg>
+          <span class="sec-acc-title">TOTP 两步验证（6 位动态码扫码绑定）</span>
+        </span>
+        <span class="sec-acc-right">
+          <span id="badge-totp-state" class="badge">检测中</span>
+          <svg class="sec-acc-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 7.5L10 12l4.5-4.5"/>
+          </svg>
+        </span>
+      </summary>
+      <div class="sec-acc-body">
+        <div id="totp-msg" class="inline-msg" hidden></div>
+        <div id="totp-unbound-view" class="form-stack">
+          <div class="totp-qr-wrap">
+            <div id="totp-qr-frame" class="totp-qr-frame" aria-label="TOTP 绑定二维码">
+              <div class="qr-fallback">正在加载绑定码…</div>
+            </div>
+            <div id="totp-qr-meta" class="section-hint">使用验证器 App 扫描二维码</div>
+          </div>
+          <div class="copy-row">
+            <span id="totp-secret-val" class="copy-url">—</span>
+            <button id="btn-copy-totp-secret" class="btn-copy" type="button">复制密钥</button>
+          </div>
+          <div class="totp-verify-row">
+            <input id="totp-code-input" class="ctrl-input is-mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位动态码">
+            <button id="btn-totp-enable" class="btn-sm is-primary" type="button">验证并启用 TOTP</button>
+          </div>
+        </div>
+        <div id="totp-bound-view" class="form-stack" hidden>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-k">状态</span>
+              <span class="kv-v" style="color:var(--ok);">已启用动态口令保护</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-k">启用时间</span>
+              <span id="totp-enabled-at" class="kv-v">-</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button id="btn-totp-reset" class="btn-sm is-warn is-flex" type="button">重置新密钥</button>
+            <button id="btn-totp-disable" class="btn-sm is-danger is-flex" type="button">关闭 TOTP</button>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- ③-C 公网反代与会话安全 -->
+    <details id="acc-security" class="card sec-acc">
+      <summary class="sec-acc-head">
+        <span class="sec-acc-left">
+          <svg class="sec-acc-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 2.5l6 2.5v4.8c0 3.7-2.5 6.8-6 7.7-3.5-.9-6-4-6-7.7V5l6-2.5z"/>
+          </svg>
+          <span class="sec-acc-title">公网反代与会话安全</span>
+        </span>
+        <span class="sec-acc-right">
+          <span id="badge-sec-summary" class="badge">标准模式</span>
+          <svg class="sec-acc-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 7.5L10 12l4.5-4.5"/>
+          </svg>
+        </span>
+      </summary>
+      <div class="sec-acc-body">
+        <div id="sec-msg" class="inline-msg" hidden></div>
+        <label class="switch-row">
+          <div class="switch-info">
+            <div class="switch-title">公网（反代）仅允许 Key 登录</div>
+            <div class="switch-desc">默认关闭（公网仍可用账号密码 + TOTP 登录）；开启后通过 Nginx / EdgeOne 访问时禁用密码入口</div>
+          </div>
+          <input id="sec-public-key-only" class="switch-ctrl" type="checkbox">
+        </label>
+        <label class="switch-row">
+          <div class="switch-info">
+            <div class="switch-title">强制校验回源密钥头 X-Bridge-Origin-Secret</div>
+            <div class="switch-desc">仅放行携带匹配回源密钥的代理请求，防止绕过反代直接访问</div>
+          </div>
+          <input id="sec-require-origin-secret" class="switch-ctrl" type="checkbox">
+        </label>
+        <button id="btn-rotate-origin-secret" class="btn-sm is-warn is-full" type="button">轮换生成新回源密钥</button>
+        <div id="origin-secret-reveal" class="reveal-card" hidden>
+          <div class="reveal-head">
+            <span>新回源密钥 · 仅此一次展示</span>
+            <button id="btn-dismiss-origin-secret" class="btn-sm" type="button">关闭</button>
+          </div>
+          <div class="copy-row">
+            <span id="origin-secret-value" class="copy-url">—</span>
+            <button id="btn-copy-origin-secret" class="btn-copy" type="button">复制密钥</button>
+          </div>
+          <div class="reveal-note">请同步填入反代主机 Nginx 配置：<br><code id="origin-secret-nginx" style="font-family:var(--font-mono);word-break:break-all;"></code></div>
+        </div>
+        <div class="kv-list">
+          <div class="kv-row">
+            <span class="kv-k">可信代理 IP</span>
+            <span id="sec-trusted-proxies" class="kv-v">-</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">公网访问地址</span>
+            <span id="sec-public-url" class="kv-v">-</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">回源密钥状态</span>
+            <span id="sec-origin-status" class="kv-v">-</span>
+          </div>
+        </div>
+        <button id="btn-clear-sessions" class="btn-sm is-danger is-full" type="button">一键踢出全部已登录设备</button>
+      </div>
+    </details>
+
+    <!-- ③-C Access Key 管理（可选备用 / 只读分发） -->
+    <details id="acc-keys" class="card sec-acc">
+      <summary class="sec-acc-head">
+        <span class="sec-acc-left">
+          <svg class="sec-acc-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7.2" cy="10" r="3.5"/><path d="M10.7 10H17.5M14.8 10v2.6M17.2 10v2"/>
+          </svg>
+          <span class="sec-acc-title">Access Key 管理（可选备用 / 只读分发）</span>
+        </span>
+        <span class="sec-acc-right">
+          <span id="badge-keys-count" class="badge">0 个有效</span>
+          <svg class="sec-acc-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 7.5L10 12l4.5-4.5"/>
+          </svg>
+        </span>
+      </summary>
+      <div class="sec-acc-body">
+        <div class="form-stack">
+          <div class="field">
+            <label class="field-label" for="key-label">密钥备注</label>
+            <input id="key-label" class="ctrl-input" type="text" maxlength="40" placeholder="如：备用免密设备 / 同事只读">
+          </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label class="field-label" for="key-scope">访问权限</label>
+              <select id="key-scope" class="ctrl-select">
+                <option value="full">完整控制 (full)</option>
+                <option value="readonly">仅只读 (readonly)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="key-ttl">有效期</label>
+              <select id="key-ttl" class="ctrl-select">
+                <option value="1">24 小时 (1天)</option>
+                <option value="7">7 天</option>
+                <option value="30" selected>30 天</option>
+                <option value="0">长期有效</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row">
+            <input id="key-require-totp" type="checkbox">
+            <span>要求叠加 TOTP 验证码</span>
+          </label>
+          <button id="btn-key-create" class="btn-sm is-primary is-full" type="button">生成 Access Key</button>
+        </div>
+        <div id="keys-msg" class="inline-msg" hidden></div>
+        <div id="key-reveal-card" class="reveal-card" hidden>
+          <div class="reveal-head">
+            <span>新 Access Key · 仅此一次展示，请妥善保存</span>
+            <button id="btn-dismiss-new-key" class="btn-sm" type="button">关闭</button>
+          </div>
+          <div id="key-reveal-qr" class="reveal-qr" aria-label="Access Key 二维码"></div>
+          <div class="copy-row">
+            <span id="key-reveal-value" class="copy-url">—</span>
+            <button id="btn-copy-new-key" class="btn-copy" type="button">复制 Key</button>
+          </div>
+          <div class="reveal-note">可用手机扫码识别 Key 文本，或直接复制到远程工作台登录页；刷新后将无法再次查看明文。</div>
+        </div>
+        <div id="key-list" class="key-list">
+          <div class="empty-note">暂无 Access Key</div>
+        </div>
+      </div>
+    </details>
+
+    <!-- ④ 最近会话速览 -->
+    <section class="card" aria-label="最近会话速览">
+      <div class="section-head">
+        <h2 class="section-title">最近会话速览</h2>
+        <span id="threads-count" class="section-hint">最多 6 条</span>
+      </div>
+      <div id="thread-list" class="thread-list">
+        <div class="empty-note">正在加载最近会话…</div>
+      </div>
+    </section>
+  </main>
+  <script>
+  (() => {
+    'use strict';
+
+    const $ = id => document.getElementById(id);
+    const uiToken = new URLSearchParams(window.location.search).get('token') || '';
+
+    const state = {
+      selectedUrl: '',
+      hostThemeLocked: false,
+      baseUptimeSec: null,
+      lastPollMs: 0,
+      serviceOk: false,
+      fetching: false,
+      totpFetching: false,
+      totpData: null,
+      lastStatus: null
+    };
+
+    function withTokenUrl(path) {
+      if (!uiToken) return path;
+      const sep = path.includes('?') ? '&' : '?';
+      return `${path}${sep}token=${encodeURIComponent(uiToken)}`;
+    }
+
+    async function apiGet(path) {
+      const headers = {};
+      if (uiToken) headers['x-sidecar-token'] = uiToken;
+      const res = await fetch(withTokenUrl(path), { cache: 'no-store', headers });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok === false) {
+        throw new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    async function apiPost(path, body) {
+      const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': uiToken };
+      const res = await fetch(withTokenUrl(path), {
+        method: 'POST',
+        cache: 'no-store',
+        headers,
+        body: JSON.stringify(body || {})
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok === false) {
+        throw new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    // ===== 1. 主题自适应（prefers-color-scheme + 宿主 postMessage）=====
+    function setThemeMode(mode) {
+      const dark = mode === 'dark';
+      document.body.dataset.theme = dark ? 'dark' : 'light';
+      const meta = $('meta-theme-color');
+      if (meta) meta.setAttribute('content', dark ? '#0F1117' : '#FAF9F7');
+    }
+
+    function parseLuminance(color) {
+      if (typeof color !== 'string') return null;
+      const s = color.trim().toLowerCase();
+      if (!s) return null;
+      if (s.startsWith('#')) {
+        let hex = s.slice(1);
+        if (hex.length === 3 || hex.length === 4) {
+          hex = hex.slice(0, 3).split('').map(c => c + c).join('');
+        } else if (hex.length >= 6) {
+          hex = hex.slice(0, 6);
+        } else {
+          return null;
+        }
+        const n = parseInt(hex, 16);
+        if (Number.isNaN(n)) return null;
+        const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      }
+      const m = s.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/);
+      if (m) {
+        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+        if ([r, g, b].every(Number.isFinite)) {
+          return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        }
+      }
+      return null;
+    }
+
+    function detectThemeFromVars(vars, payload) {
+      const bgKeys = [
+        '--vscode-editor-background',
+        '--vscode-sideBar-background',
+        '--bg',
+        '--bg-canvas',
+        '--background'
+      ];
+      for (const k of bgKeys) {
+        const lum = parseLuminance(vars[k]);
+        if (lum !== null) return lum < 0.5 ? 'dark' : 'light';
+      }
+      const hint = String(vars['color-scheme'] || (payload && (payload.theme || payload.kind)) || '').toLowerCase();
+      if (hint.includes('dark') || hint.includes('hc-black')) return 'dark';
+      if (hint.includes('light')) return 'light';
+      return null;
+    }
+
+    const colorQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    setThemeMode(colorQuery && colorQuery.matches ? 'dark' : 'light');
+    if (colorQuery && colorQuery.addEventListener) {
+      colorQuery.addEventListener('change', e => {
+        if (!state.hostThemeLocked) setThemeMode(e.matches ? 'dark' : 'light');
+      });
+    }
+
+    window.addEventListener('message', e => {
+      if (e.data && e.data.type === 'theme-change' && e.data.payload && e.data.payload.cssVariables) {
+        const vars = e.data.payload.cssVariables;
+        for (const [k, v] of Object.entries(vars)) document.documentElement.style.setProperty(k, v);
+        const detected = detectThemeFromVars(vars, e.data.payload);
+        if (detected) {
+          state.hostThemeLocked = true;
+          setThemeMode(detected);
+        }
+      }
+    });
+    // ===== 2. 格式化与安全辅助 =====
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function joinUrl(base, routePath) {
+      const b = String(base || '/').replace(/\/+$/, '');
+      const p = String(routePath || '/');
+      const norm = p.startsWith('/') ? p : '/' + p;
+      return (b === '' || b === '/') ? norm : b + norm;
+    }
+
+    function formatUptime(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return '-';
+      const s = Math.floor(sec);
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (d > 0) return `${d} 天 ${h} 小时`;
+      if (h > 0) return `${h} 小时 ${m} 分`;
+      if (m > 0) return `${m} 分 ${r} 秒`;
+      return `${r} 秒`;
+    }
+
+    function formatRelativeTime(iso) {
+      if (!iso) return '未知时间';
+      const t = Date.parse(iso);
+      if (!Number.isFinite(t)) return '未知时间';
+      const diffSec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+      if (diffSec < 45) return '刚刚';
+      if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+      if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+      if (diffSec < 2592000) return `${Math.floor(diffSec / 86400)} 天前`;
+      return new Date(t).toLocaleDateString('zh-CN');
+    }
+
+    function formatDateTime(iso) {
+      if (!iso) return '-';
+      const t = typeof iso === 'number' ? iso : Date.parse(iso);
+      if (!Number.isFinite(t)) return '-';
+      return new Date(t).toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function showInlineMsg(id, text, isErr) {
+      const el = $(id);
+      if (!el) return;
+      if (!text) {
+        el.hidden = true;
+        el.textContent = '';
+        el.className = 'inline-msg';
+        return;
+      }
+      el.textContent = text;
+      el.className = `inline-msg ${isErr ? 'is-err' : 'is-ok'}`;
+      el.hidden = false;
+    }
+
+    async function copyText(text, btn, defaultLabel) {
+      if (!text) return false;
+      let ok = false;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(text); ok = true; } catch (_e) { /* fallback */ }
+      }
+      if (!ok) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ok = document.execCommand('copy'); } catch (_e) { ok = false; }
+        document.body.removeChild(ta);
+      }
+      if (ok && btn) {
+        const baseLabel = btn.dataset.origLabel || defaultLabel || btn.textContent;
+        btn.dataset.origLabel = baseLabel;
+        btn.textContent = '已复制 ✓';
+        btn.classList.add('is-copied');
+        clearTimeout(Number(btn.dataset.copyTid || 0));
+        btn.dataset.copyTid = String(setTimeout(() => {
+          btn.textContent = baseLabel;
+          btn.classList.remove('is-copied');
+        }, 2000));
+      }
+      return ok;
+    }
+
+    function runTwoStep(btn, confirmLabel, actionFn) {
+      if (!btn) return;
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.origLabel = btn.dataset.origLabel || btn.textContent;
+        btn.dataset.armed = '1';
+        btn.textContent = confirmLabel;
+        btn.classList.add('is-armed');
+        clearTimeout(Number(btn.dataset.armTid || 0));
+        btn.dataset.armTid = String(setTimeout(() => {
+          btn.dataset.armed = '0';
+          btn.textContent = btn.dataset.origLabel;
+          btn.classList.remove('is-armed');
+        }, 4000));
+        return;
+      }
+      clearTimeout(Number(btn.dataset.armTid || 0));
+      btn.dataset.armed = '0';
+      btn.textContent = btn.dataset.origLabel;
+      btn.classList.remove('is-armed');
+      actionFn();
+    }
+
+    // ===== 3. ISO/IEC 18004 离线 QR Code 生成器 (Byte 模式 V1-V8, EC=L) =====
+    const QR_V_L = [
+      { ver: 1, size: 21, dataBytes: 19, ecPerBlock: 7, blocks: 1, align: [] },
+      { ver: 2, size: 25, dataBytes: 34, ecPerBlock: 10, blocks: 1, align: [6, 18] },
+      { ver: 3, size: 29, dataBytes: 55, ecPerBlock: 15, blocks: 1, align: [6, 22] },
+      { ver: 4, size: 33, dataBytes: 80, ecPerBlock: 20, blocks: 1, align: [6, 26] },
+      { ver: 5, size: 37, dataBytes: 108, ecPerBlock: 26, blocks: 1, align: [6, 30] },
+      { ver: 6, size: 41, dataBytes: 136, ecPerBlock: 18, blocks: 2, align: [6, 34] },
+      { ver: 7, size: 45, dataBytes: 156, ecPerBlock: 20, blocks: 2, align: [6, 22, 38] },
+      { ver: 8, size: 49, dataBytes: 194, ecPerBlock: 24, blocks: 2, align: [6, 24, 42] }
+    ];
+
+    const GF_EXP = new Uint8Array(512);
+    const GF_LOG = new Uint8Array(256);
+    for (let x = 1, i = 0; i < 255; i++) {
+      GF_EXP[i] = x;
+      GF_EXP[i + 255] = x;
+      GF_LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11D;
+    }
+
+    function gfMul(a, b) {
+      return (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+    }
+
+    function rsGenPoly(ecLen) {
+      let poly = [1];
+      for (let i = 0; i < ecLen; i++) {
+        const next = new Array(poly.length + 1).fill(0);
+        const root = GF_EXP[i];
+        for (let j = 0; j < poly.length; j++) {
+          next[j] ^= poly[j];
+          next[j + 1] ^= gfMul(poly[j], root);
+        }
+        poly = next;
+      }
+      return poly;
+    }
+    function rsCompute(data, ecLen) {
+      const gen = rsGenPoly(ecLen);
+      const buf = new Uint8Array(data.length + ecLen);
+      buf.set(data, 0);
+      for (let i = 0; i < data.length; i++) {
+        const coef = buf[i];
+        if (coef !== 0) {
+          for (let j = 1; j < gen.length; j++) buf[i + j] ^= gfMul(gen[j], coef);
+        }
+      }
+      return buf.slice(data.length);
+    }
+
+    function utf8Bytes(str) {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str);
+      const esc = unescape(encodeURIComponent(str));
+      const out = new Uint8Array(esc.length);
+      for (let i = 0; i < esc.length; i++) out[i] = esc.charCodeAt(i);
+      return out;
+    }
+
+    function encodeQrBytes(bytes) {
+      const spec = QR_V_L.find(v => bytes.length <= v.dataBytes - 2);
+      if (!spec) return null;
+      const bits = [];
+      const pushBits = (val, len) => {
+        for (let b = len - 1; b >= 0; b--) bits.push((val >>> b) & 1);
+      };
+      pushBits(0b0100, 4);
+      pushBits(bytes.length, 8);
+      for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+      const maxBits = spec.dataBytes * 8;
+      for (let t = 0; t < 4 && bits.length < maxBits; t++) bits.push(0);
+      while (bits.length % 8 !== 0) bits.push(0);
+      const dataCW = new Uint8Array(spec.dataBytes);
+      let cwIdx = 0;
+      for (let i = 0; i < bits.length; i += 8) {
+        let b = 0;
+        for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+        dataCW[cwIdx++] = b;
+      }
+      const pads = [0xEC, 0x11];
+      for (let p = 0; cwIdx < spec.dataBytes; p++) dataCW[cwIdx++] = pads[p & 1];
+      const blocksCount = spec.blocks || 1;
+      const blockDataLen = spec.dataBytes / blocksCount;
+      const dataBlocks = [];
+      const ecBlocks = [];
+      for (let b = 0; b < blocksCount; b++) {
+        const slice = dataCW.subarray(b * blockDataLen, (b + 1) * blockDataLen);
+        dataBlocks.push(slice);
+        ecBlocks.push(rsCompute(slice, spec.ecPerBlock));
+      }
+      const allCW = new Uint8Array(spec.dataBytes + blocksCount * spec.ecPerBlock);
+      let idx = 0;
+      for (let i = 0; i < blockDataLen; i++) {
+        for (let b = 0; b < blocksCount; b++) allCW[idx++] = dataBlocks[b][i];
+      }
+      for (let i = 0; i < spec.ecPerBlock; i++) {
+        for (let b = 0; b < blocksCount; b++) allCW[idx++] = ecBlocks[b][i];
+      }
+      return { spec, allCW };
+    }
+
+    function buildQrBaseMatrix(spec) {
+      const n = spec.size;
+      const mod = new Uint8Array(n * n);
+      const func = new Uint8Array(n * n);
+      const setF = (r, c, dark) => {
+        if (r >= 0 && r < n && c >= 0 && c < n) {
+          mod[r * n + c] = dark ? 1 : 0;
+          func[r * n + c] = 1;
+        }
+      };
+      const drawFinder = (r0, c0) => {
+        for (let dr = -1; dr <= 7; dr++) {
+          for (let dc = -1; dc <= 7; dc++) {
+            const inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+            const dark = inside && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+            setF(r0 + dr, c0 + dc, dark);
+          }
+        }
+      };
+      drawFinder(0, 0);
+      drawFinder(0, n - 7);
+      drawFinder(n - 7, 0);
+      for (const ar of spec.align) {
+        for (const ac of spec.align) {
+          if (func[ar * n + ac]) continue;
+          for (let dr = -2; dr <= 2; dr++) {
+            for (let dc = -2; dc <= 2; dc++) {
+              setF(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+            }
+          }
+        }
+      }
+      for (let i = 8; i <= n - 9; i++) {
+        if (!func[6 * n + i]) setF(6, i, (i & 1) === 0);
+        if (!func[i * n + 6]) setF(i, 6, (i & 1) === 0);
+      }
+      setF(n - 8, 8, 1);
+      for (let i = 0; i <= 8; i++) {
+        if (i !== 6) { func[8 * n + i] = 1; func[i * n + 8] = 1; }
+      }
+      for (let i = 1; i <= 7; i++) func[(n - i) * n + 8] = 1;
+      for (let i = 1; i <= 8; i++) func[8 * n + (n - i)] = 1;
+      if (spec.ver >= 7) {
+        let rem = spec.ver << 12;
+        for (let b = 17; b >= 12; b--) {
+          if ((rem >>> b) & 1) rem ^= (0x1F25 << (b - 12));
+        }
+        const vInfo = (spec.ver << 12) | rem;
+        for (let i = 0; i < 18; i++) {
+          const bit = (vInfo >>> i) & 1;
+          const a = Math.floor(i / 3);
+          const b = n - 11 + (i % 3);
+          setF(a, b, bit);
+          setF(b, a, bit);
+        }
+      }
+      return { n, mod, func };
+    }
+
+    function placeQrData(mod, func, n, allCW) {
+      let bitIdx = 0;
+      const totalBits = allCW.length * 8;
+      let dir = -1;
+      for (let col = n - 1; col > 0; col -= 2) {
+        if (col === 6) col--;
+        for (let step = 0; step < n; step++) {
+          const r = dir === -1 ? (n - 1 - step) : step;
+          for (let dx = 0; dx < 2; dx++) {
+            const c = col - dx;
+            if (!func[r * n + c]) {
+              let bit = 0;
+              if (bitIdx < totalBits) {
+                bit = (allCW[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1;
+                bitIdx++;
+              }
+              mod[r * n + c] = bit;
+            }
+          }
+        }
+        dir = -dir;
+      }
+    }
+
+    function writeQrFormat(mat, n, maskId) {
+      const data = (0b01 << 3) | (maskId & 7);
+      let rem = data << 10;
+      for (let b = 14; b >= 10; b--) {
+        if ((rem >>> b) & 1) rem ^= (0x537 << (b - 10));
+      }
+      const fmt = ((data << 10) | rem) ^ 0x5412;
+      const bit = idx => (fmt >>> idx) & 1;
+      for (let i = 0; i <= 5; i++) {
+        mat[8 * n + i] = bit(14 - i);
+        mat[i * n + 8] = bit(i);
+      }
+      mat[8 * n + 7] = bit(8);
+      mat[8 * n + 8] = bit(7);
+      mat[7 * n + 8] = bit(6);
+      for (let i = 0; i <= 6; i++) mat[(n - 1 - i) * n + 8] = bit(14 - i);
+      for (let i = 0; i <= 7; i++) mat[8 * n + (n - 8 + i)] = bit(7 - i);
+    }
+
+    const QR_MASKS = [
+      (r, c) => ((r + c) & 1) === 0,
+      (r, _c) => (r & 1) === 0,
+      (_r, c) => (c % 3) === 0,
+      (r, c) => ((r + c) % 3) === 0,
+      (r, c) => (((r >> 1) + Math.floor(c / 3)) & 1) === 0,
+      (r, c) => (((r * c) & 1) + ((r * c) % 3)) === 0,
+      (r, c) => ((((r * c) & 1) + ((r * c) % 3)) & 1) === 0,
+      (r, c) => ((((r + c) & 1) + ((r * c) % 3)) & 1) === 0
+    ];
+
+    function qrPenalty(mat, n) {
+      let score = 0;
+      for (let r = 0; r < n; r++) {
+        let runH = 1, runV = 1;
+        for (let i = 1; i < n; i++) {
+          if (mat[r * n + i] === mat[r * n + i - 1]) runH++;
+          else { if (runH >= 5) score += 3 + (runH - 5); runH = 1; }
+          if (mat[i * n + r] === mat[(i - 1) * n + r]) runV++;
+          else { if (runV >= 5) score += 3 + (runV - 5); runV = 1; }
+        }
+        if (runH >= 5) score += 3 + (runH - 5);
+        if (runV >= 5) score += 3 + (runV - 5);
+      }
+      for (let r = 0; r < n - 1; r++) {
+        for (let c = 0; c < n - 1; c++) {
+          const v = mat[r * n + c];
+          if (v === mat[r * n + c + 1] && v === mat[(r + 1) * n + c] && v === mat[(r + 1) * n + c + 1]) {
+            score += 3;
+          }
+        }
+      }
+      const patA = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1];
+      const patB = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0];
+      for (let r = 0; r < n; r++) {
+        for (let i = 0; i <= n - 11; i++) {
+          let mhA = true, mhB = true, mvA = true, mvB = true;
+          for (let k = 0; k < 11; k++) {
+            const h = mat[r * n + i + k], v = mat[(i + k) * n + r];
+            if (h !== patA[k]) mhA = false;
+            if (h !== patB[k]) mhB = false;
+            if (v !== patA[k]) mvA = false;
+            if (v !== patB[k]) mvB = false;
+            if (!mhA && !mhB && !mvA && !mvB) break;
+          }
+          if (mhA) score += 40;
+          if (mhB) score += 40;
+          if (mvA) score += 40;
+          if (mvB) score += 40;
+        }
+      }
+      let dark = 0;
+      for (let i = 0; i < mat.length; i++) dark += mat[i];
+      const dev = Math.abs((dark * 100) / (n * n) - 50);
+      score += Math.floor(dev / 5) * 10;
+      return score;
+    }
+
+    function generateQrMatrix(text) {
+      const encoded = encodeQrBytes(utf8Bytes(text));
+      if (!encoded) return null;
+      const { spec, allCW } = encoded;
+      const { n, mod, func } = buildQrBaseMatrix(spec);
+      placeQrData(mod, func, n, allCW);
+
+      let bestMat = null, bestMask = 0, bestScore = Infinity;
+      for (let m = 0; m < 8; m++) {
+        const cand = new Uint8Array(mod);
+        const fn = QR_MASKS[m];
+        for (let r = 0; r < n; r++) {
+          for (let c = 0; c < n; c++) {
+            if (!func[r * n + c] && fn(r, c)) cand[r * n + c] ^= 1;
+          }
+        }
+        writeQrFormat(cand, n, m);
+        const p = qrPenalty(cand, n);
+        if (p < bestScore) {
+          bestScore = p;
+          bestMask = m;
+          bestMat = cand;
+        }
+      }
+      return { ver: spec.ver, size: n, mask: bestMask, matrix: bestMat };
+    }
+
+    function renderQrSvg(text, ariaLabel) {
+      const qr = generateQrMatrix(text);
+      if (!qr) return null;
+      const q = 4;
+      const total = qr.size + q * 2;
+      const parts = [];
+      for (let r = 0; r < qr.size; r++) {
+        let c = 0;
+        while (c < qr.size) {
+          if (qr.matrix[r * qr.size + c]) {
+            let run = 1;
+            while (c + run < qr.size && qr.matrix[r * qr.size + c + run]) run++;
+            parts.push(`M${c + q},${r + q}h${run}v1h-${run}z`);
+            c += run;
+          } else {
+            c++;
+          }
+        }
+      }
+      const label = escapeHtml(ariaLabel || '访问二维码');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" role="img" aria-label="${label}">` +
+        `<rect width="${total}" height="${total}" fill="#FFFFFF"/>` +
+        `<path d="${parts.join('')}" fill="#0F172A"/>` +
+        `</svg>`;
+      return { svg, ver: qr.ver, size: qr.size, mask: qr.mask };
+    }
+    // ===== 4. 界面渲染与交互 =====
+    function updateUptimeBadge() {
+      const el = $('badge-uptime');
+      if (!el) return;
+      if (!state.serviceOk || state.baseUptimeSec === null) {
+        el.textContent = '运行时长 -';
+        return;
+      }
+      const elapsed = Math.max(0, Math.floor((Date.now() - state.lastPollMs) / 1000));
+      el.textContent = `运行 ${formatUptime(state.baseUptimeSec + elapsed)}`;
+    }
+
+    function renderHeader(data) {
+      const ok = !!(data && data.ok);
+      state.serviceOk = ok;
+      const st = $('badge-status');
+      st.className = `badge ${ok ? 'is-ok' : 'is-err'}`;
+      st.innerHTML = `<span class="dot ${ok ? 'is-pulse' : ''}"></span><span>${ok ? '运行中' : '服务异常'}</span>`;
+
+      const mg = $('badge-managed');
+      const isSidecar = data && data.managedBy === 'antigravity-sidecar';
+      mg.className = `badge ${isSidecar ? 'is-accent' : ''}`;
+      mg.textContent = isSidecar ? '官方 Sidecar 托管' : '独立进程';
+
+      $('badge-port').textContent = data && data.port ? `:${data.port}` : ':-';
+      $('badge-pid').textContent = data && data.pid ? `PID ${data.pid}` : 'PID -';
+
+      if (ok && Number.isFinite(Number(data.uptimeSec))) {
+        state.baseUptimeSec = Number(data.uptimeSec);
+      } else if (ok && data.startedAt) {
+        const ts = Date.parse(data.startedAt);
+        state.baseUptimeSec = Number.isFinite(ts) ? Math.max(0, Math.floor((Date.now() - ts) / 1000)) : null;
+      } else {
+        state.baseUptimeSec = null;
+      }
+      state.lastPollMs = Date.now();
+      updateUptimeBadge();
+    }
+
+    function updateSelectedQr(url) {
+      state.selectedUrl = url || '';
+      $('selected-url').textContent = state.selectedUrl || '暂无可用地址';
+      const frame = $('qr-frame');
+      const meta = $('qr-meta');
+      if (!state.selectedUrl) {
+        frame.innerHTML = '<div class="qr-fallback">暂无可用地址</div>';
+        meta.textContent = '等待地址';
+        return;
+      }
+      const res = renderQrSvg(state.selectedUrl, '访问二维码');
+      if (!res) {
+        frame.innerHTML = '<div class="qr-fallback">地址过长，请直接复制链接</div>';
+        meta.textContent = '超出 V8 容量';
+        return;
+      }
+      frame.innerHTML = res.svg;
+      meta.textContent = `QR V${res.ver} · ${res.size}×${res.size}`;
+    }
+
+    function classifyLanItem(item) {
+      if (item && (item.kind === 'public' || item.isPublic)) {
+        const isHttps = String(item.url || '').toLowerCase().startsWith('https://');
+        return { cls: 'is-public', text: isHttps ? '公网 HTTPS' : '公网 HTTP' };
+      }
+      if (item && item.preferred) return { cls: 'is-preferred', text: '推荐局域网' };
+      const kind = String((item && item.kind) || '').toLowerCase();
+      if (kind === 'tun' || kind === 'virtual' || kind === 'vpn' || kind === 'proxy') {
+        return { cls: 'is-tun', text: '虚拟/代理网卡' };
+      }
+      if (kind === 'lan') return { cls: '', text: '局域网' };
+      return { cls: 'is-tun', text: '虚拟/代理网卡' };
+    }
+
+    function renderLanSection(data) {
+      const list = Array.isArray(data && data.lanUrls) ? data.lanUrls.filter(x => x && x.url) : [];
+      const fallback = (data && data.localUrl) || window.location.origin + '/';
+      const urls = list.length ? list.slice() : [{ url: fallback, ip: fallback, preferred: true, kind: 'lan' }];
+      const pubUrl = data && data.security && typeof data.security.publicUrl === 'string'
+        ? data.security.publicUrl.trim() : '';
+      if (pubUrl && !urls.some(x => x.url === pubUrl)) {
+        urls.push({
+          url: pubUrl,
+          ip: pubUrl.replace(/^https?:\/\//i, ''),
+          kind: 'public',
+          preferred: false,
+          isPublic: true
+        });
+      }
+      const stillValid = urls.some(x => x.url === state.selectedUrl);
+      if (!stillValid) {
+        const pref = urls.find(x => x.preferred) || urls[0];
+        state.selectedUrl = pref.url;
+      }
+      const container = $('lan-pills');
+      container.innerHTML = '';
+      urls.forEach(item => {
+        const tag = classifyLanItem(item);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `lan-pill${item.url === state.selectedUrl ? ' is-active' : ''}`;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', item.url === state.selectedUrl ? 'true' : 'false');
+        btn.innerHTML = `<span class="lan-pill-ip">${escapeHtml(item.ip || item.url)}</span>` +
+          `<span class="lan-pill-tag ${tag.cls}">${escapeHtml(tag.text)}</span>`;
+        btn.addEventListener('click', () => {
+          state.selectedUrl = item.url;
+          renderLanSection(data);
+        });
+        container.appendChild(btn);
+      });
+      updateSelectedQr(state.selectedUrl);
+
+      const localBase = (data && data.localUrl) || '/';
+      const routes = (data && data.routes) || {};
+      $('btn-open-studio').href = joinUrl(localBase, routes.studio || '/');
+      $('link-classic').href = joinUrl(localBase, routes.classic || '/classic');
+      $('link-dsh').href = joinUrl(localBase, routes.dsh || '/dsh');
+    }
+    function renderDiagnostics(data) {
+      const ls = (data && data.languageServer) || {};
+      const lsOk = !!ls.ok;
+      const lsPill = $('diag-ls-pill');
+      lsPill.className = `diag-pill ${lsOk ? 'is-ok' : 'is-err'}`;
+      lsPill.textContent = lsOk ? '在线' : '离线';
+      $('diag-ls-val').textContent = lsOk
+        ? `${ls.version || '未知'}${ls.httpsPort ? ' · :' + ls.httpsPort : ''}`
+        : '未连接';
+      $('diag-ls-sub').textContent = lsOk ? 'HTTPS 接口就绪' : '等待语言服务启动';
+
+      const px = (data && data.proxy) || {};
+      const pxPill = $('diag-proxy-pill');
+      if (!px.enable) {
+        pxPill.className = 'diag-pill';
+        pxPill.textContent = '未启用';
+        $('diag-proxy-val').textContent = '直连模式';
+        $('diag-proxy-sub').textContent = '未配置本地代理';
+      } else {
+        const reach = !!px.reachable;
+        pxPill.className = `diag-pill ${reach ? 'is-ok' : 'is-err'}`;
+        pxPill.textContent = reach ? '连通' : '不可达';
+        $('diag-proxy-val').textContent = px.server || '已配置';
+        $('diag-proxy-sub').textContent = reach ? '代理端口可达' : '代理端口不可达';
+      }
+
+      const username = data && data.auth && data.auth.username ? String(data.auth.username) : '未配置';
+      const sec = (data && data.security) || {};
+      const totpOn = typeof sec.totpEnabled === 'boolean' ? sec.totpEnabled : !!(state.totpData && state.totpData.enabled);
+      const authNotes = ['需密码鉴权'];
+      if (totpOn) authNotes.push('已开启 TOTP');
+      if (sec.publicKeyOnly) authNotes.push('公网仅 Key');
+      $('diag-auth-val').textContent = username;
+      $('diag-auth-sub').textContent = authNotes.join(' · ');
+
+      const sess = Number(data && data.activeSessions);
+      const count = Number.isFinite(sess) ? sess : 0;
+      const sessPill = $('diag-sess-pill');
+      sessPill.className = `diag-pill ${count > 0 ? 'is-ok' : ''}`;
+      sessPill.textContent = count > 0 ? '活跃' : '空闲';
+      $('diag-sess-val').textContent = `${count} 个会话`;
+      $('diag-sess-sub').textContent = count > 0 ? '已有远程设备在线' : '暂无远程设备连接';
+    }
+
+    function renderThreads(data) {
+      const listEl = $('thread-list');
+      const items = Array.isArray(data && data.recentThreads) ? data.recentThreads.slice(0, 6) : [];
+      $('threads-count').textContent = items.length ? `最近 ${items.length} 条` : '最多 6 条';
+      if (!items.length) {
+        listEl.innerHTML = '<div class="empty-note">暂无最近会话记录</div>';
+        return;
+      }
+      const localUrl = (data && data.localUrl) || '/';
+      const baseThreadUrl = localUrl.endsWith('/') ? localUrl : localUrl + '/';
+      listEl.innerHTML = items.map(t => {
+        const href = `${baseThreadUrl}?thread=${encodeURIComponent(t.id || '')}`;
+        const title = escapeHtml(t.title || '未命名会话');
+        const proj = escapeHtml(t.projectName || '默认工作区');
+        const rel = escapeHtml(formatRelativeTime(t.updatedAt));
+        const running = !!t.running;
+        return `<a class="thread-item" href="${escapeHtml(href)}" target="_blank" rel="noopener">` +
+          `<span class="thread-dot${running ? ' is-running' : ''}" aria-hidden="true"></span>` +
+          `<span class="thread-body">` +
+            `<div class="thread-title">${title}</div>` +
+            `<div class="thread-meta">` +
+              `<span class="thread-proj">${proj}${running ? ' · 运行中' : ''}</span>` +
+              `<span class="thread-time">${rel}</span>` +
+            `</div>` +
+          `</span>` +
+        `</a>`;
+      }).join('');
+    }
+    function renderTotpSection(totp) {
+      if (totp) state.totpData = totp;
+      const cur = state.totpData;
+      const secTotp = state.lastStatus && state.lastStatus.security && typeof state.lastStatus.security.totpEnabled === 'boolean'
+        ? state.lastStatus.security.totpEnabled : null;
+      const enabled = cur ? !!cur.enabled : !!secTotp;
+      const badge = $('badge-totp-state');
+      badge.className = `badge ${enabled ? 'is-ok' : 'is-warn'}`;
+      badge.textContent = enabled ? '已启用' : '未启用待绑定';
+      $('totp-unbound-view').hidden = enabled;
+      $('totp-bound-view').hidden = !enabled;
+      if (enabled) {
+        $('totp-enabled-at').textContent = formatDateTime(cur && cur.enabledAt);
+        return;
+      }
+      const uri = (cur && (cur.otpauthUri || cur.uri)) || '';
+      const secret = (cur && (cur.pendingSecret || cur.secret)) || '';
+      $('totp-secret-val').textContent = secret || '—';
+      const frame = $('totp-qr-frame');
+      const meta = $('totp-qr-meta');
+      if (!uri) {
+        frame.innerHTML = '<div class="qr-fallback">正在加载绑定码…</div>';
+        meta.textContent = '使用验证器 App 扫描二维码';
+        return;
+      }
+      const qr = renderQrSvg(uri, 'TOTP 绑定二维码');
+      if (!qr) {
+        frame.innerHTML = '<div class="qr-fallback">URI 超出 V8 容量，请复制下方密钥手动添加</div>';
+        meta.textContent = '请使用下方 Base32 密钥';
+      } else {
+        frame.innerHTML = qr.svg;
+        meta.textContent = `QR V${qr.ver} · ${qr.size}×${qr.size} · 扫码后输入 6 位动态码`;
+      }
+    }
+
+    async function fetchTotpStatus() {
+      if (state.totpFetching) return;
+      state.totpFetching = true;
+      try {
+        const data = await apiGet('/api/panel/totp');
+        renderTotpSection(data);
+      } catch (err) {
+        showInlineMsg('totp-msg', `读取 TOTP 配置失败：${err.message}`, true);
+      } finally {
+        state.totpFetching = false;
+      }
+    }
+
+    async function enableTotp() {
+      const code = ($('totp-code-input').value || '').replace(/\s+/g, '');
+      if (!/^\d{6}$/.test(code)) {
+        showInlineMsg('totp-msg', '请输入 6 位数字动态码', true);
+        return;
+      }
+      const btn = $('btn-totp-enable');
+      btn.disabled = true;
+      showInlineMsg('totp-msg', '', false);
+      try {
+        const res = await apiPost('/api/panel/totp/enable', { code });
+        $('totp-code-input').value = '';
+        if (res && typeof res.enabled === 'boolean') renderTotpSection(res);
+        showInlineMsg('totp-msg', 'TOTP 两步验证已启用 ✓', false);
+        await Promise.all([fetchTotpStatus(), fetchPanelStatus(false)]);
+      } catch (err) {
+        showInlineMsg('totp-msg', `启用失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function mutateTotp(action) {
+      showInlineMsg('totp-msg', '', false);
+      try {
+        const res = await apiPost(`/api/panel/totp/${action}`, {});
+        if (res && (res.otpauthUri || res.pendingSecret || typeof res.enabled === 'boolean')) {
+          renderTotpSection(res);
+        }
+        showInlineMsg('totp-msg', action === 'reset' ? '已重置密钥，请使用验证器重新扫码绑定' : '已关闭 TOTP 两步验证', false);
+        await Promise.all([fetchTotpStatus(), fetchPanelStatus(false)]);
+      } catch (err) {
+        showInlineMsg('totp-msg', `操作失败：${err.message}`, true);
+      }
+    }
+
+    function renderSecuritySection(data) {
+      const sec = (data && data.security) || {};
+      const keyOnlyEl = $('sec-public-key-only');
+      const originEl = $('sec-require-origin-secret');
+      if (!keyOnlyEl.disabled) keyOnlyEl.checked = !!sec.publicKeyOnly;
+      if (!originEl.disabled) originEl.checked = !!sec.requireOriginSecret;
+
+      const tags = [];
+      if (sec.requireOriginSecret) tags.push('回源校验');
+      if (sec.publicKeyOnly) tags.push('公网仅 Key');
+      const badge = $('badge-sec-summary');
+      badge.className = `badge ${tags.length ? 'is-ok' : ''}`;
+      badge.textContent = tags.length ? tags.join(' · ') : '账号+TOTP';
+
+      const tpRaw = sec.trustedProxies ?? sec.trustedProxyIps;
+      const tp = Array.isArray(tpRaw) ? tpRaw : (tpRaw ? [String(tpRaw)] : []);
+      $('sec-trusted-proxies').textContent = tp.length ? tp.join(', ') : '未配置';
+      $('sec-public-url').textContent = sec.publicUrl || '未配置';
+      const hasSecret = Boolean(sec.hasOriginSecret || sec.originSecretConfigured || sec.originSecretSet || sec.originSecretPrefix);
+      $('sec-origin-status').textContent = hasSecret
+        ? (sec.originSecretPrefix ? `已配置 (${sec.originSecretPrefix}...)` : '已配置')
+        : '未生成';
+    }
+
+    async function updateSecurityFlag(key, el) {
+      const nextVal = !!el.checked;
+      el.disabled = true;
+      showInlineMsg('sec-msg', '', false);
+      try {
+        await apiPost('/api/panel/security', { [key]: nextVal });
+        showInlineMsg('sec-msg', '安全策略已更新 ✓', false);
+        await fetchPanelStatus(false);
+      } catch (err) {
+        el.checked = !nextVal;
+        showInlineMsg('sec-msg', `更新失败：${err.message}`, true);
+      } finally {
+        el.disabled = false;
+      }
+    }
+
+    async function rotateOriginSecret() {
+      const btn = $('btn-rotate-origin-secret');
+      btn.disabled = true;
+      showInlineMsg('sec-msg', '', false);
+      try {
+        const res = await apiPost('/api/panel/security', { rotateOriginSecret: true });
+        const secret = res.originSecret || res.secret || (res.security && res.security.originSecret) || '';
+        if (secret) {
+          $('origin-secret-value').textContent = secret;
+          $('origin-secret-nginx').textContent = `proxy_set_header X-Bridge-Origin-Secret "${secret}";`;
+          $('origin-secret-reveal').hidden = false;
+        }
+        showInlineMsg('sec-msg', '已生成新回源密钥，请同步更新 Nginx 配置', false);
+        await fetchPanelStatus(false);
+      } catch (err) {
+        showInlineMsg('sec-msg', `轮换密钥失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function clearAllSessions() {
+      const btn = $('btn-clear-sessions');
+      btn.disabled = true;
+      showInlineMsg('sec-msg', '', false);
+      try {
+        await apiPost('/api/panel/sessions/clear', {});
+        showInlineMsg('sec-msg', '已踢出全部已登录设备，远程需重新验证登录 ✓', false);
+        await fetchPanelStatus(false);
+      } catch (err) {
+        showInlineMsg('sec-msg', `踢出失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function renderKeysSection(data) {
+      const rawList = Array.isArray(data && data.keys)
+        ? data.keys
+        : (data && data.security && Array.isArray(data.security.keys) ? data.security.keys : []);
+      const toMs = v => (typeof v === 'number' ? v : (v ? Date.parse(v) : 0)) || 0;
+      const now = Date.now();
+      const activeCount = rawList.filter(k => {
+        if (!k || k.revoked || k.revokedAt) return false;
+        const exp = toMs(k.expiresAt);
+        return !exp || exp > now;
+      }).length;
+      const badge = $('badge-keys-count');
+      badge.className = `badge ${activeCount > 0 ? 'is-accent' : ''}`;
+      badge.textContent = activeCount > 0 ? `${activeCount} 个有效` : '暂无有效 Key';
+
+      const listEl = $('key-list');
+      if (!rawList.length) {
+        listEl.innerHTML = '<div class="empty-note">暂无 Access Key（当前主登录方式为账号密码 + TOTP）</div>';
+        return;
+      }
+      listEl.innerHTML = rawList.map(k => {
+        const revoked = !!(k.revoked || k.revokedAt);
+        const expMs = k.expiresAt ? (typeof k.expiresAt === 'number' ? k.expiresAt : Date.parse(k.expiresAt)) : 0;
+        const expired = !revoked && expMs > 0 && expMs < now;
+        const scope = String(k.scope || k.role || 'full').toLowerCase();
+        const isRo = scope === 'readonly';
+        const reqTotp = !!(k.requireTotp ?? k.totpRequired);
+        const prefix = String(k.prefix || k.id || '').replace(/\.+$/, '');
+        const expText = expMs > 0 ? `到期 ${new Date(expMs).toLocaleDateString('zh-CN')}` : '长期有效';
+        const usedAt = k.lastUsedAt || k.lastUsed;
+        const usedIp = k.lastUsedIp || k.lastIp;
+        const usedText = usedAt ? `最近 ${formatRelativeTime(usedAt)}${usedIp ? ' · ' + usedIp : ''}` : '尚未使用';
+        return `<div class="key-item">` +
+          `<div class="key-top">` +
+            `<div class="key-title-row">` +
+              `<span class="key-name">${escapeHtml(k.label || k.name || '未命名密钥')}</span>` +
+              `<code class="key-prefix">${escapeHtml(prefix)}...</code>` +
+            `</div>` +
+            `<div class="key-badges">` +
+              `<span class="badge ${isRo ? 'is-info' : 'is-accent'}">${isRo ? '只读' : '完整'}</span>` +
+              (reqTotp ? `<span class="badge is-warn">需 TOTP</span>` : '') +
+              (revoked ? `<span class="badge is-err">已吊销</span>` : (expired ? `<span class="badge is-err">已过期</span>` : '')) +
+            `</div>` +
+          `</div>` +
+          `<div class="key-meta">` +
+            `<span>${escapeHtml(expText)} · ${escapeHtml(usedText)}</span>` +
+            (!revoked ? `<button class="btn-sm is-danger" type="button" data-revoke-id="${escapeHtml(k.id)}">吊销</button>` : '') +
+          `</div>` +
+        `</div>`;
+      }).join('');
+    }
+
+    async function createAccessKey() {
+      const label = ($('key-label').value || '').trim() || '备用设备';
+      const scope = $('key-scope').value;
+      const days = Number($('key-ttl').value);
+      const requireTotp = !!$('key-require-totp').checked;
+      const btn = $('btn-key-create');
+      btn.disabled = true;
+      showInlineMsg('keys-msg', '', false);
+      try {
+        const res = await apiPost('/api/panel/keys/create', { label, scope, ttlDays: days, days, requireTotp });
+        const rawKey = res.key || res.rawKey || res.token || res.secret || (res.item && res.item.key) || '';
+        $('key-label').value = '';
+        if (rawKey) {
+          $('key-reveal-value').textContent = rawKey;
+          const qrRes = renderQrSvg(rawKey, 'Access Key 二维码');
+          $('key-reveal-qr').innerHTML = qrRes ? qrRes.svg : '<div class="qr-fallback">Key 过长，请直接复制</div>';
+          $('key-reveal-card').hidden = false;
+        }
+        showInlineMsg('keys-msg', 'Access Key 创建成功，请立即复制保存 ✓', false);
+        await fetchPanelStatus(false);
+      } catch (err) {
+        showInlineMsg('keys-msg', `创建失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function revokeAccessKey(id, btn) {
+      if (!id) return;
+      if (btn) btn.disabled = true;
+      showInlineMsg('keys-msg', '', false);
+      try {
+        await apiPost('/api/panel/keys/revoke', { id });
+        showInlineMsg('keys-msg', '已吊销 Access Key 并失效关联会话 ✓', false);
+        await fetchPanelStatus(false);
+      } catch (err) {
+        showInlineMsg('keys-msg', `吊销失败：${err.message}`, true);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function fetchPanelStatus(manual) {
+      if (state.fetching) return;
+      state.fetching = true;
+      const btn = $('btn-refresh');
+      const startMs = Date.now();
+      btn.classList.add('is-spinning');
+      try {
+        const hdrs = uiToken ? { 'x-sidecar-token': uiToken } : {};
+        const res = await fetch(withTokenUrl('/api/panel-status'), { cache: 'no-store', headers: hdrs });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        state.lastStatus = data;
+        const banner = $('err-banner');
+        if (data.ok === false) {
+          banner.textContent = data.error ? `服务状态异常：${data.error}` : 'LAN 远程桥服务报告异常，请检查运行状态。';
+          banner.hidden = false;
+        } else {
+          banner.hidden = true;
+          banner.textContent = '';
+        }
+        renderHeader(data);
+        renderLanSection(data);
+        renderDiagnostics(data);
+        renderTotpSection();
+        renderSecuritySection(data);
+        renderKeysSection(data);
+        renderThreads(data);
+        $('diag-updated').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+      } catch (err) {
+        renderHeader({ ok: false });
+        const banner = $('err-banner');
+        banner.textContent = `无法连接状态接口 /api/panel-status（${err && err.message ? err.message : '网络异常'}），将在 10 秒后重试。`;
+        banner.hidden = false;
+      } finally {
+        const remain = manual ? Math.max(0, 360 - (Date.now() - startMs)) : 0;
+        setTimeout(() => {
+          btn.classList.remove('is-spinning');
+          state.fetching = false;
+        }, remain);
+      }
+    }
+
+    $('btn-copy').addEventListener('click', () => copyText(state.selectedUrl, $('btn-copy'), '复制链接'));
+    $('btn-refresh').addEventListener('click', () => { fetchPanelStatus(true); fetchTotpStatus(); });
+
+    $('acc-totp').addEventListener('toggle', () => { if ($('acc-totp').open) fetchTotpStatus(); });
+    $('btn-copy-totp-secret').addEventListener('click', () => {
+      const secret = state.totpData && (state.totpData.pendingSecret || state.totpData.secret);
+      copyText(secret, $('btn-copy-totp-secret'), '复制密钥');
+    });
+    $('btn-totp-enable').addEventListener('click', enableTotp);
+    $('totp-code-input').addEventListener('keydown', e => { if (e.key === 'Enter') enableTotp(); });
+    $('btn-totp-reset').addEventListener('click', () => runTwoStep($('btn-totp-reset'), '确认重置密钥?', () => mutateTotp('reset')));
+    $('btn-totp-disable').addEventListener('click', () => runTwoStep($('btn-totp-disable'), '确认关闭 TOTP?', () => mutateTotp('disable')));
+
+    $('sec-public-key-only').addEventListener('change', () => updateSecurityFlag('publicKeyOnly', $('sec-public-key-only')));
+    $('sec-require-origin-secret').addEventListener('change', () => updateSecurityFlag('requireOriginSecret', $('sec-require-origin-secret')));
+    $('btn-rotate-origin-secret').addEventListener('click', () => runTwoStep($('btn-rotate-origin-secret'), '确认轮换密钥?', rotateOriginSecret));
+    $('btn-copy-origin-secret').addEventListener('click', () => copyText($('origin-secret-value').textContent, $('btn-copy-origin-secret'), '复制密钥'));
+    $('btn-dismiss-origin-secret').addEventListener('click', () => {
+      $('origin-secret-reveal').hidden = true;
+      $('origin-secret-value').textContent = '—';
+      $('origin-secret-nginx').textContent = '';
+    });
+    $('btn-clear-sessions').addEventListener('click', () => runTwoStep($('btn-clear-sessions'), '确认踢出全部设备?', clearAllSessions));
+
+    $('btn-key-create').addEventListener('click', createAccessKey);
+    $('btn-copy-new-key').addEventListener('click', () => copyText($('key-reveal-value').textContent, $('btn-copy-new-key'), '复制 Key'));
+    $('btn-dismiss-new-key').addEventListener('click', () => {
+      $('key-reveal-card').hidden = true;
+      $('key-reveal-value').textContent = '—';
+      $('key-reveal-qr').innerHTML = '';
+    });
+    $('key-list').addEventListener('click', e => {
+      const btn = e.target.closest('[data-revoke-id]');
+      if (!btn) return;
+      runTwoStep(btn, '确认吊销?', () => revokeAccessKey(btn.dataset.revokeId, btn));
+    });
+
+    fetchPanelStatus(false);
+    fetchTotpStatus();
+    setInterval(() => fetchPanelStatus(false), 10000);
+    setInterval(updateUptimeBadge, 1000);
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+node_modules/
+plugin/data/
+*.bak*
+*.png
+AUTH-PORT.md
+PLAN.md
+PLUGIN.md
+plugin/HANDOFF-AI-CENTER.md
+plugin/NGINX-EDGEONE.md
+.DS_Store
+Thumbs.db
