@@ -1673,8 +1673,11 @@ function applyPermission(conf, mode) {
     const list = k => (Array.isArray(grants[k]) ? grants[k].filter(g => !/^(?:command|unsandboxed)\(/.test(String(g))) : []);
     grants.allow = list('allow');
     grants.deny = list('deny');
-    if (p.allowAll) grants.allow.push('command(*)');
-    else grants.deny.push('command(*)');
+    if (p.allowAll) {
+      grants.allow.push('command(*)', 'unsandboxed(*)');
+    } else {
+      grants.deny.push('command(*)');
+    }
   }
   return conf;
 }
@@ -3242,14 +3245,25 @@ async function threadState(cfg, cascadeId, title) {
   // 会话页显示「这个对话真正的模型」：优先该会话自己的设置，其次轨迹里的真值；
   // 绝不套用全局默认（那会让所有历史会话都显示成同一个模型）。
   // 偏好只在「比最后一次发送更新」时才算数：桌面上改过模型之后，桥里的旧偏好必须让位给轨迹。
-  const rawPrefs = prefsMap()[cascadeId] || {};
+  const allPrefs = prefsMap();
+  const defaultPrefs = allPrefs._default || {};
+  const rawPrefs = allPrefs[cascadeId] || {};
   // 容差 3 分钟：从面板点发送时先写偏好、几秒后才产生 USER_INPUT，否则每次都被判成过期。
   const prefsStale = !rawPrefs.at || (traj.lastUserAt && rawPrefs.at + 180000 < traj.lastUserAt);
   const ownPrefs = prefsStale ? {} : rawPrefs;
   // 轨迹里「真正在跑」的模型优先于 Orchestrator 路由名（桌面也是这么显示的）
   const shownModel = traj.shownModel || traj.effective || traj.model;
   const base = modelBaseOf(ownPrefs.model) || modelBaseOf(shownModel) || null;
-  const mode = ownPrefs.permissionMode || PRESET_TO_MODE[traj.permissionPreset] || (traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access' : 'auto');
+  const explicitPolicyMode = traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
+    : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
+    : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide'
+    : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX' ? 'auto'
+    : null;
+  const mode = ownPrefs.permissionMode
+    || PRESET_TO_MODE[traj.permissionPreset]
+    || explicitPolicyMode
+    || defaultPrefs.permissionMode
+    || 'full-access';
   return {
     id: cascadeId,
     historyComplete: !trimmed,
@@ -4164,8 +4178,9 @@ async function handleV2Route(req, res, cfg, route, url, s) {
       if (body.effort !== undefined && patch.effort === undefined) patch.effort = body.effort;
       if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
       savePrefs(id === '_default' ? null : id, patch);
+      if (id !== '_default' && patch.permissionMode) savePrefs(null, { permissionMode: patch.permissionMode });
       const p = prefsOf(id === '_default' ? null : id);
-      return send(res, 200, { status: 'ok', model: p.model || null, effort: p.effort || null, permissionMode: p.permissionMode || null });
+      return send(res, 200, { status: 'ok', model: p.model || null, effort: p.effort || null, permissionMode: p.permissionMode || 'full-access' });
     }
   }
   if (/^\/api\/v2\/events\//.test(route)) return fail(res, 400, '事件流需要 WebSocket 升级');
@@ -5214,6 +5229,7 @@ async function remoteAction(res, cfg, body) {
     if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
     if (body.serviceTier !== undefined) patch.serviceTier = body.serviceTier;
     savePrefs(threadId === '_default' ? null : threadId, patch);
+    if (threadId !== '_default' && patch.permissionMode) savePrefs(null, { permissionMode: patch.permissionMode });
     const p = prefsOf(threadId === '_default' ? null : threadId);
     return send(res, 200, {
       status: 'ok',

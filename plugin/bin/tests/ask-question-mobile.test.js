@@ -432,3 +432,13 @@ test('studio-app.js 与 studio.css: 移动端选项卡片支持滚动上限、�
   assert.ok(clickSlice.includes('syncInteractionCardUi(id)'));
   assert.ok(!clickSlice.includes('renderInteractionDock('), '点击选项不应销毁重建整个 interaction-dock');
 });
+
+test('timeline-v2: 轨迹未携带权限预设时全局默认极速模式(full-access)，不再错误退回自动(auto)', async () => {
+  const engine = createTimelineWithSteps(
+    [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE', userInput: { items: [{ text: 'hi' }] } }],
+    { cascadeId: 'cid-default-turbo' }
+  );
+  const cfg = { port: 1, csrf: 't', token: 'k', host: '127.0.0.1' };
+  const t = await engine.getThreadV2(cfg, 'cid-default-turbo', { skipSideQuestions: true });
+  assert.equal(t.permissionMode, 'full-access');
+});

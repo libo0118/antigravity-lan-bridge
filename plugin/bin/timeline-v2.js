@@ -684,17 +684,24 @@ function createTimelineV2(deps) {
         }
       }
     }
-    const rawPrefs = (prefsMap && prefsMap()[cascadeId]) || {};
+    const allPrefs = (prefsMap && prefsMap()) || {};
+    const defaultPrefs = allPrefs._default || {};
+    const rawPrefs = allPrefs[cascadeId] || {};
     const lastUserAt = (meta && meta.lastUserAt) || 0;
     const prefsStale = !rawPrefs.at || (lastUserAt && rawPrefs.at + 180000 < lastUserAt);
     const ownPrefs = prefsStale ? {} : rawPrefs;
     const model = modelBaseOf(ownPrefs.model) || modelBaseOf(shownModel) || null;
     const effort = ownPrefs.effort || shownEffort || effortOf(shownModel) || null;
     const autoPolicy = meta && meta.autoPolicy;
+    const explicitPolicyMode = autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
+      : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
+      : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide'
+      : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX' ? 'auto'
+      : null;
     const inferredMode = PRESET_TO_MODE[(meta && meta.permissionPreset) || '']
-      || (autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
-        : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
-        : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide' : 'auto');
+      || explicitPolicyMode
+      || defaultPrefs.permissionMode
+      || 'full-access';
     const permissionMode = ownPrefs.permissionMode || inferredMode;
     return { model, modelDisplay: cleanModelDisplay(model, shownModel), effort, permissionMode };
   }
