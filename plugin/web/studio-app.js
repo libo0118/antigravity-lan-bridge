@@ -137,6 +137,11 @@
     wsRetryTimer: null,
     pollTimer: null,
     healthTimer: null,
+    agyUpdateTimer: null,
+    agyUpgradePollTimer: null,
+    agyUpdates: null,
+    agyLastUpgradeFinishAt: 0,
+    verModalRefresh: null,
     subagentTimer: null,
     sideQuestionTimer: null,
     bgSuspended: false,
@@ -1569,6 +1574,241 @@
         warn.title = `代理不可达${px.server ? ` (${px.server})` : ''}，可能影响模型或外部网络请求`;
       }
     } catch {}
+  }
+
+  function renderAgyVersionBadges() {
+    const snap = S.agyUpdates;
+    const sideBtn = $('btn-sidebar-version');
+    const sideCur = $('sidebar-ver-cur');
+    const sideDot = $('sidebar-ver-dot');
+    const sideLbl = $('sidebar-ver-label');
+    const menuBtn = $('btn-menu');
+    if (!snap) return;
+
+    const upgrading = snap.upgrade && snap.upgrade.state === 'upgrading';
+    const hasUpdate = Boolean(snap.hasUpdate);
+    const appCur = (snap.app && snap.app.current) || '';
+    const cliCur = (snap.cli && snap.cli.current) || '';
+    const ver = appCur || cliCur;
+
+    if (sideCur) sideCur.textContent = ver ? `v${ver}` : 'v—';
+    if (sideBtn) {
+      sideBtn.classList.toggle('has-update', hasUpdate && !upgrading);
+      sideBtn.classList.toggle('is-upgrading', upgrading);
+      if (upgrading) {
+        sideBtn.title = (snap.upgrade && snap.upgrade.message) || '正在升级 Antigravity…';
+      } else if (hasUpdate) {
+        const parts = [];
+        if (snap.app && snap.app.hasUpdate) parts.push(`服务 ${snap.app.current}→${snap.app.latest}`);
+        if (snap.cli && snap.cli.hasUpdate) parts.push(`CLI ${snap.cli.current}→${snap.cli.latest}`);
+        sideBtn.title = `检测到新版本：${parts.join('，')}（点击查看并手动升级）`;
+      } else {
+        sideBtn.title = `服务 v${appCur || '未知'} · CLI v${cliCur || '未知'}（点击检查更新）`;
+      }
+    }
+    if (sideDot) sideDot.hidden = !hasUpdate && !upgrading;
+    if (sideLbl) {
+      sideLbl.textContent = upgrading
+        ? '升级中…'
+        : (hasUpdate ? `有新版本 (${snap.updateCount})` : (snap.checkedAt ? '已是最新' : '检查更新'));
+    }
+    if (menuBtn) menuBtn.classList.toggle('has-update-dot', hasUpdate || upgrading);
+  }
+
+  function stopAgyUpgradePolling() {
+    if (S.agyUpgradePollTimer) {
+      clearInterval(S.agyUpgradePollTimer);
+      S.agyUpgradePollTimer = null;
+    }
+  }
+
+  function ensureAgyUpgradePolling() {
+    if (S.agyUpgradePollTimer) return;
+    S.agyUpgradePollTimer = setInterval(() => {
+      loadAgyUpdates({ silent: true }).catch(() => {});
+    }, 1500);
+  }
+
+  async function loadAgyUpdates(opts = {}) {
+    if (!S.authed) return null;
+    try {
+      const qs = opts.force ? '?force=1' : '';
+      const snap = await apiFetch(withBase(`/api/v2/system/updates${qs}`), undefined, { noAuthRedirect: true });
+      if (!snap) return null;
+      const prevState = S.agyUpdates && S.agyUpdates.upgrade && S.agyUpdates.upgrade.state;
+      S.agyUpdates = snap;
+      renderAgyVersionBadges();
+      if (typeof S.verModalRefresh === 'function') S.verModalRefresh();
+
+      const curUp = snap.upgrade || {};
+      if (curUp.state === 'upgrading') {
+        ensureAgyUpgradePolling();
+      } else {
+        stopAgyUpgradePolling();
+        if (prevState === 'upgrading' && curUp.finishedAt && curUp.finishedAt !== S.agyLastUpgradeFinishAt) {
+          S.agyLastUpgradeFinishAt = curUp.finishedAt;
+          showToast(curUp.message || (curUp.state === 'done' ? '升级完成' : '升级失败'), curUp.state === 'done' ? 'ok' : 'error');
+        }
+      }
+      return snap;
+    } catch (err) {
+      if (!opts.silent) showToast(err.message || '版本检查失败', 'error');
+      return null;
+    }
+  }
+
+  function formatCheckTime(ts) {
+    if (!ts) return '尚未检查';
+    try {
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}:${ss}`;
+    } catch { return '刚刚'; }
+  }
+
+  function openAgyVersionModal() {
+    if (isMobileLayout()) closeSidebar();
+    const wrap = document.createElement('div');
+    let busyCheck = false;
+    let busyClean = false;
+
+    const renderCard = (key, item, upgrading, activeTarget, readonly) => {
+      if (!item) return '';
+      const cur = item.current ? `v${item.current}` : '未检测到';
+      const lat = item.latest ? `v${item.latest}` : '—';
+      const badgeCls = item.hasUpdate ? 'is-new' : (item.current && item.latest ? 'is-latest' : 'is-muted');
+      const badgeText = item.hasUpdate ? '有新版本' : (item.current && item.latest ? '已是最新' : (item.error ? '检查失败' : '待检查'));
+      const isThisUpgrading = upgrading && activeTarget === key;
+      const canClick = !readonly && !upgrading && item.canUpgrade && item.hasUpdate;
+      const btnText = isThisUpgrading
+        ? '正在升级…'
+        : (item.hasUpdate ? (key === 'cli' ? '立即升级 CLI' : '立即升级服务') : '已是最新版本');
+
+      return `<section class="ver-card${item.hasUpdate ? ' has-update' : ''}">` +
+        `<div class="ver-card-head"><span class="ver-card-title">${esc(item.label || key)}</span><span class="ver-badge ${badgeCls}">${esc(badgeText)}</span></div>` +
+        `<div class="ver-nums"><span>当前 <code>${esc(cur)}</code></span><span class="ver-arrow">${item.hasUpdate ? '→' : '·'}</span><span>最新 <code>${esc(lat)}</code></span></div>` +
+        (item.note ? `<div class="ver-note">${esc(item.note)}</div>` : '') +
+        (item.error ? `<div class="ver-err">检查失败：${esc(item.error)}</div>` : '') +
+        `<div class="ver-card-actions">` +
+          (readonly
+            ? `<span class="ver-note">只读密钥不可执行升级</span>`
+            : `<button class="ver-btn${canClick ? ' ver-btn-primary' : ''}" type="button" data-upgrade-target="${esc(key)}"${canClick ? '' : ' disabled'}>${esc(btnText)}</button>`) +
+        `</div>` +
+      `</section>`;
+    };
+
+    const renderBody = () => {
+      const snap = S.agyUpdates || {};
+      const up = snap.upgrade || {};
+      const upgrading = up.state === 'upgrading';
+      const readonly = isReadonly();
+      const cleanup = snap.cleanup || { count: 0, items: [], totalLabel: '0 B' };
+      const intervalHours = Math.max(1, Math.round((snap.intervalMs || 7200000) / 3600000));
+
+      const cleanupHtml = cleanup.count > 0
+        ? `<section class="ver-card">` +
+            `<div class="ver-card-head"><span class="ver-card-title">旧版本残留清理</span><span class="ver-badge is-muted">可释放 ${esc(cleanup.totalLabel || '')}</span></div>` +
+            `<div class="ver-note">${cleanup.items.map(i => `${esc(i.label)} (${esc(i.sizeLabel)})`).join(' · ')}</div>` +
+            `<div class="ver-card-actions">` +
+              (readonly
+                ? `<span class="ver-note">只读密钥不可清理</span>`
+                : `<button class="ver-btn" type="button" data-ver-action="cleanup"${(busyClean || upgrading) ? ' disabled' : ''}>${busyClean ? '清理中…' : '立即清理旧版本'}</button>`) +
+            `</div>` +
+          `</section>`
+        : '';
+
+      const upgradeBoxHtml = up.state && up.state !== 'idle'
+        ? `<section class="ver-upgrade-box is-${esc(up.state)}">` +
+            `<div class="ver-upgrade-msg">${esc(up.message || (upgrading ? '升级进行中…' : '完成'))}</div>` +
+            (up.logs ? `<pre class="ver-log">${esc(up.logs)}</pre>` : '') +
+          `</section>`
+        : '';
+
+      wrap.innerHTML =
+        `<div class="modal-head"><h3 class="modal-title">Antigravity 版本与升级</h3>` +
+        `<button class="icon-btn" type="button" data-close-modal aria-label="关闭">✕</button></div>` +
+        `<div class="ver-modal-body">` +
+          renderCard('app', snap.app, upgrading, up.target, readonly) +
+          renderCard('cli', snap.cli, upgrading, up.target, readonly) +
+          cleanupHtml +
+          upgradeBoxHtml +
+          `<div class="ver-modal-foot">` +
+            `<span>上次检查：${esc(formatCheckTime(snap.checkedAt))} · 每 ${intervalHours} 小时自动检查</span>` +
+            `<button class="ver-btn" type="button" data-ver-action="recheck"${(busyCheck || snap.checking || upgrading) ? ' disabled' : ''}>${(busyCheck || snap.checking) ? '检查中…' : '立即检查更新'}</button>` +
+          `</div>` +
+        `</div>`;
+
+      const logEl = wrap.querySelector('.ver-log');
+      if (logEl) logEl.scrollTop = logEl.scrollHeight;
+    };
+
+    wrap.addEventListener('click', async ev => {
+      const upBtn = ev.target.closest('[data-upgrade-target]');
+      if (upBtn && !upBtn.disabled) {
+        const target = upBtn.dataset.upgradeTarget;
+        try {
+          const snap = await apiFetch(withBase('/api/v2/system/updates/upgrade'), { target });
+          if (snap) {
+            S.agyUpdates = snap;
+            renderAgyVersionBadges();
+            renderBody();
+            ensureAgyUpgradePolling();
+          }
+        } catch (err) {
+          showToast(err.message || '启动升级失败', 'error');
+        }
+        return;
+      }
+      const actBtn = ev.target.closest('[data-ver-action]');
+      if (!actBtn || actBtn.disabled) return;
+      const act = actBtn.dataset.verAction;
+      if (act === 'recheck') {
+        busyCheck = true;
+        renderBody();
+        try {
+          const snap = await apiFetch(withBase('/api/v2/system/updates/check'), {});
+          if (snap) {
+            S.agyUpdates = snap;
+            renderAgyVersionBadges();
+          }
+          showToast(snap && snap.hasUpdate ? '检测到新版本，可手动点击升级' : '当前已是最新版本', 'ok');
+        } catch (err) {
+          showToast(err.message || '检查更新失败', 'error');
+        } finally {
+          busyCheck = false;
+          renderBody();
+        }
+      } else if (act === 'cleanup') {
+        busyClean = true;
+        renderBody();
+        try {
+          const res = await apiFetch(withBase('/api/v2/system/updates/cleanup'), {});
+          if (res) {
+            S.agyUpdates = res;
+            renderAgyVersionBadges();
+            showToast(res.removedCount ? `已清理 ${res.removedCount} 项旧版本，释放 ${res.freedLabel}` : '没有可清理的旧版本', 'ok');
+          }
+        } catch (err) {
+          showToast(err.message || '清理旧版本失败', 'error');
+        } finally {
+          busyClean = false;
+          renderBody();
+        }
+      }
+    });
+
+    S.verModalRefresh = renderBody;
+    renderBody();
+    const backdrop = openModal(wrap, 'modal-settings');
+    const origClose = S.modalCloseFn;
+    S.modalCloseFn = () => {
+      if (S.verModalRefresh === renderBody) S.verModalRefresh = null;
+      if (typeof origClose === 'function') origClose();
+    };
+    loadAgyUpdates({ silent: true }).catch(() => {});
+    return backdrop;
   }
   async function loadModelsAndDefaults() {
     const [models, defaults] = await Promise.all([
@@ -7252,6 +7492,7 @@
     }
 
     if ($('btn-composer-settings')) $('btn-composer-settings').addEventListener('click', openComposerSettingsModal);
+    if ($('btn-sidebar-version')) $('btn-sidebar-version').addEventListener('click', openAgyVersionModal);
     if ($('btn-voice')) $('btn-voice').addEventListener('click', toggleVoiceRecording);
     if ($('btn-voice-cancel')) $('btn-voice-cancel').addEventListener('click', () => cancelVoiceRecording());
     if ($('btn-send')) $('btn-send').addEventListener('click', sendMessage);
@@ -7663,6 +7904,12 @@
     renderBtwReferences();
     syncComposerState();
     await Promise.all([loadModelsAndDefaults(), checkHealthz()]);
+    loadAgyUpdates({ silent: true }).catch(() => {});
+    if (!S.agyUpdateTimer) {
+      S.agyUpdateTimer = setInterval(() => {
+        if (!S.bgSuspended && S.authed) loadAgyUpdates({ silent: true }).catch(() => {});
+      }, 10 * 60 * 1000);
+    }
     const explicitThread = normalizeThreadId(deepThread);
     const savedThread = explicitThread ? '' : readSavedThreadId();
     const targetThread = explicitThread || savedThread;

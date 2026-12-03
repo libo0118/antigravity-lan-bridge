@@ -1,0 +1,149 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+
+const {
+  compareSemver,
+  parseAppLatestFromGettingStarted,
+  parseLatestFromChangelog,
+  scanOldVersions,
+  cleanupOldVersions,
+  createAgyUpdater,
+} = require('../agy-updater');
+
+test('compareSemver 与官方发布页解析准确无误', () => {
+  assert.equal(compareSemver('1.5.22', '1.5.21'), 1);
+  assert.equal(compareSemver('2.37.0', '2.37.0'), 0);
+  assert.equal(compareSemver('1.5.16', '1.5.21'), -1);
+
+  const md = '[Download for x64](https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-99999/linux-x64/Antigravity.tar.gz)';
+  const parsed = parseAppLatestFromGettingStarted(md, 'linux-x64');
+  assert.equal(parsed.version, '2.38.0');
+  assert.equal(parsed.buildId, '99999');
+  assert.match(parsed.downloadUrl, /2\.38\.0-99999\/linux-x64\/Antigravity\.tar\.gz$/);
+
+  const cl = '## Antigravity App\n### [v2.38.1](/releases?tab=hub&version=2.38.1)\n';
+  assert.equal(parseLatestFromChangelog(cl, 'Antigravity App'), '2.38.1');
+});
+
+test('scanOldVersions 与 cleanupOldVersions 仅清理旧版本并保留运行中与最新版本', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cleanup-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const hubBin = path.join(home, '.antigravity-hub-server', 'bin');
+  fs.mkdirSync(path.join(hubBin, '2.35.0-x64'), { recursive: true });
+  fs.mkdirSync(path.join(hubBin, '2.36.0-x64'), { recursive: true });
+  fs.mkdirSync(path.join(hubBin, '2.37.0-x64'), { recursive: true });
+  fs.writeFileSync(path.join(hubBin, '2.35.0-x64', 'language_server'), 'old35');
+  fs.writeFileSync(path.join(hubBin, '2.36.0-x64', 'language_server'), 'old36');
+  fs.writeFileSync(path.join(hubBin, '2.37.0-x64', 'language_server'), 'cur37');
+
+  const optDir = path.join(home, '.local', 'opt', 'antigravity');
+  fs.mkdirSync(path.join(optDir, 'Antigravity-x64'), { recursive: true });
+  fs.mkdirSync(path.join(optDir, 'Antigravity-x64.bak-12345'), { recursive: true });
+  fs.writeFileSync(path.join(optDir, 'Antigravity-x64.bak-12345', 'bin'), 'backup');
+
+  const binDir = path.join(home, '.local', 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'agy'), 'active-cli');
+  fs.writeFileSync(path.join(binDir, 'agy.bak'), 'old-cli');
+
+  // 假设当前正在运行 2.36.0，而最新已安装 2.37.0 → 两者都必须保留，只清 2.35.0 + bak
+  const scan = scanOldVersions({ homedir: home, activeAppVersion: '2.36.0' });
+  assert.equal(scan.items.length, 3);
+  assert.ok(scan.items.some(i => i.path.endsWith('2.35.0-x64')));
+  assert.ok(!scan.items.some(i => i.path.endsWith('2.36.0-x64')));
+  assert.ok(!scan.items.some(i => i.path.endsWith('2.37.0-x64')));
+
+  // 当切到 2.37.0 后执行清理 → 2.35.0、2.36.0、Antigravity-x64.bak-*、agy.bak 全部清掉，保留 2.37.0 与 agy
+  const cleaned = cleanupOldVersions({ homedir: home, activeAppVersion: '2.37.0' });
+  assert.equal(cleaned.removed.length, 4);
+  assert.equal(fs.existsSync(path.join(hubBin, '2.37.0-x64')), true);
+  assert.equal(fs.existsSync(path.join(hubBin, '2.36.0-x64')), false);
+  assert.equal(fs.existsSync(path.join(optDir, 'Antigravity-x64')), true);
+  assert.equal(fs.existsSync(path.join(optDir, 'Antigravity-x64.bak-12345')), false);
+  assert.equal(fs.existsSync(path.join(binDir, 'agy')), true);
+  assert.equal(fs.existsSync(path.join(binDir, 'agy.bak')), false);
+});
+
+test('createAgyUpdater 定时节流查版本、手动升级 CLI 并在升级后自动清理旧版本', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-updater-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'data');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(home, '.antigravity-hub-server', 'bin', '2.36.0-x64'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.antigravity-hub-server', 'bin', '2.37.0-x64'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.antigravity-hub-server', 'bin', '2.36.0-x64', 'ls'), 'old');
+  fs.writeFileSync(path.join(home, '.antigravity-hub-server', 'bin', '2.37.0-x64', 'ls'), 'new');
+
+  let cliVersion = '1.5.21';
+  let fetchCount = 0;
+  let now = 100000;
+
+  const updater = createAgyUpdater({
+    dataDir,
+    homedir: home,
+    platform: 'linux',
+    arch: 'x64',
+    intervalMs: 7200000,
+    now: () => now,
+    getLsInfo: async () => ({ ok: true, version: '2.37.0' }),
+    findCliBin: () => '/fake/agy',
+    fetchText: async url => {
+      fetchCount += 1;
+      if (url.includes('getting-started.md')) {
+        return '[Download](https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-100/linux-x64/Antigravity.tar.gz)';
+      }
+      return JSON.stringify({ version: '1.5.22', url: 'https://example.com/cli.tar.gz' });
+    },
+    execText: async (cmd, args) => {
+      if (cmd === '/fake/agy' && args[0] === '--version') return { stdout: `${cliVersion}\n`, stderr: '' };
+      return { stdout: 'inactive\n', stderr: '' };
+    },
+    spawnProc: () => {
+      const ee = new EventEmitter();
+      ee.stdout = new EventEmitter();
+      ee.stderr = new EventEmitter();
+      setTimeout(() => {
+        ee.stdout.emit('data', Buffer.from('Updated to 1.5.22\n'));
+        cliVersion = '1.5.22';
+        ee.emit('close', 0);
+      }, 15);
+      return ee;
+    },
+  });
+
+  // 1) 首次检查发现 CLI 有更新，且检测到 1 个旧版 SSH 引擎待清理
+  const s1 = await updater.checkUpdates({ force: false });
+  assert.equal(s1.app.current, '2.37.0');
+  assert.equal(s1.app.hasUpdate, false);
+  assert.equal(s1.cli.current, '1.5.21');
+  assert.equal(s1.cli.latest, '1.5.22');
+  assert.equal(s1.cli.hasUpdate, true);
+  assert.equal(s1.hasUpdate, true);
+  assert.equal(s1.cleanup.count, 1);
+  assert.equal(fetchCount, 2);
+
+  // 2) 节流窗口内不重复外网请求
+  now += 60000;
+  await updater.checkUpdates({ force: false });
+  assert.equal(fetchCount, 2);
+
+  // 3) 手动点击升级 CLI → 成功后版本号变为 1.5.22 且自动清理掉旧版 2.36.0-x64
+  const started = updater.startUpgrade('cli');
+  assert.equal(started.ok, true);
+  assert.equal(started.statusCode, 202);
+  await new Promise(r => setTimeout(r, 80));
+
+  const s2 = updater.getStatusSnapshot();
+  assert.equal(s2.upgrade.state, 'done');
+  assert.equal(s2.cli.current, '1.5.22');
+  assert.equal(s2.cli.hasUpdate, false);
+  assert.equal(s2.cleanup.count, 0);
+  assert.equal(fs.existsSync(path.join(home, '.antigravity-hub-server', 'bin', '2.36.0-x64')), false);
+});

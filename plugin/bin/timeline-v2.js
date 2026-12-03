@@ -335,7 +335,7 @@ function createTimelineV2(deps) {
   const {
     lsRpc, sessionIndex, readProjects, projectForPath, modelTable, baseById,
     nameOfEnum, modelBaseOf, effortOf, familyOfModel, ORCH_BY_FAMILY,
-    PRESET_TO_MODE, prefsMap, photoAttachment, uriToPath, shortPath,
+    PRESET_TO_MODE, readHostDefaultPermissionMode, prefsMap, photoAttachment, uriToPath, shortPath,
     readUri, prettyJson, textOf, cmdPurpose, humanErrorText, shortTitle,
     toMs, goneMark, goneHas, childMeta, resolveSideQuestionMeta, listBackgroundTasks,
     getSwarmSummary, getSwarmMembers, log,
@@ -692,17 +692,21 @@ function createTimelineV2(deps) {
     const ownPrefs = prefsStale ? {} : rawPrefs;
     const model = modelBaseOf(ownPrefs.model) || modelBaseOf(shownModel) || null;
     const effort = ownPrefs.effort || shownEffort || effortOf(shownModel) || null;
+    const serverPresetMode = PRESET_TO_MODE[(self && self.permissionPreset) || '']
+      || PRESET_TO_MODE[(meta && meta.permissionPreset) || '']
+      || null;
     const autoPolicy = meta && meta.autoPolicy;
     const explicitPolicyMode = autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
       : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
       : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide'
-      : autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX' ? 'auto'
       : null;
-    const inferredMode = PRESET_TO_MODE[(meta && meta.permissionPreset) || '']
+    const hostDefaultMode = (typeof readHostDefaultPermissionMode === 'function' ? readHostDefaultPermissionMode() : null) || null;
+    const permissionMode = serverPresetMode
+      || ownPrefs.permissionMode
       || explicitPolicyMode
+      || hostDefaultMode
       || defaultPrefs.permissionMode
       || 'full-access';
-    const permissionMode = ownPrefs.permissionMode || inferredMode;
     return { model, modelDisplay: cleanModelDisplay(model, shownModel), effort, permissionMode };
   }
 

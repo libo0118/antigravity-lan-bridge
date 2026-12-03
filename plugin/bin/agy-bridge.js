@@ -24,6 +24,7 @@ const { createTimelineV2 } = require('./timeline-v2.js');
 const swarmBoard = require('./swarm-board');
 const sec = require('./security.js');
 const { createPowertoolsBridge } = require('./powertools-bridge.js');
+const { createAgyUpdater } = require('./agy-updater.js');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
@@ -78,6 +79,48 @@ const PRESET_TO_MODE = {
   AGENT_PERMISSION_PRESET_VETTED: 'auto-decide',
   AGENT_PERMISSION_PRESET_TURBO: 'full-access',
 };
+
+let HOST_PERM_CACHE = { file: '', mtimeMs: -1, mode: null };
+
+function readHostDefaultPermissionMode(configFile) {
+  const f = configFile || path.join(os.homedir(), '.gemini', 'config', 'config.json');
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(f).mtimeMs; } catch { return null; }
+  if (HOST_PERM_CACHE.file === f && HOST_PERM_CACHE.mtimeMs === mtimeMs) {
+    return HOST_PERM_CACHE.mode;
+  }
+  let mode = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const us = (raw && raw.userSettings && typeof raw.userSettings === 'object') ? raw.userSettings : {};
+    const byPreset = PRESET_TO_MODE[us.permissionPreset || ''] || null;
+    const byPolicy = us.autoExecutionPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
+      : us.autoExecutionPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
+      : us.autoExecutionPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide'
+      : us.autoExecutionPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX' ? 'auto'
+      : null;
+    mode = byPreset || byPolicy || null;
+  } catch { mode = null; }
+  HOST_PERM_CACHE = { file: f, mtimeMs, mode };
+  return mode;
+}
+
+async function syncConversationPermissionPreset(cfg, cascadeId, mode) {
+  if (!cascadeId || cascadeId === '_default') return false;
+  const p = PERMISSION_PRESETS[mode];
+  if (!p || !p.preset) return false;
+  try {
+    await lsRpc(cfg, 'UpdateConversationAnnotations', {
+      cascadeId,
+      annotations: { permissionPreset: p.preset },
+      mergeAnnotations: true,
+    });
+    invalidateTrajCache();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // ─────────────────────────────── 配置 ───────────────────────────────
 
@@ -559,33 +602,61 @@ function sessionOf(req, cfg, ctx) {
 
 let LS = null;
 let LS_FAILED_AT = 0;
+let LS_CHECKED_AT = 0;
+let LS_SWITCHING = null;
 const LS_RETRY_MS = 15000;
+const LS_REFRESH_MS = 5000;
+
+function defaultIsPidAlive(pid) {
+  if (!pid) return true;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function invalidateLsRuntimeCaches() {
+  try { invalidateTrajCache(); } catch { /* 忽略 */ }
+  try { invalidateSlashCmdCache(); } catch { /* 忽略 */ }
+  try { invalidateProjectsCache(); } catch { /* 忽略 */ }
+  try { invalidateModelTableCache(); } catch { /* 忽略 */ }
+  try { GONE_IDS.clear(); } catch { /* 忽略 */ }
+}
+
+function resetLsCacheForTest() {
+  LS = null;
+  LS_FAILED_AT = 0;
+  LS_CHECKED_AT = 0;
+  LS_SWITCHING = null;
+}
 
 // Antigravity ≥ 2.33 把真实的 https RPC 端口写进 daemon 目录：
-//   ~/.gemini/antigravity/daemon/hub_<httpPort>.json → {pid, httpsPort, httpPort, lsVersion, csrfToken}
-// 端口是运行时分配的（例如 9328/9329），按端口段扫描已经不可靠，优先读这个文件。
-function hubFiles() {
-  const dir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+//   ~/.gemini/antigravity/daemon/hub_<httpPort>.json 或 ls_<hash>.json → {pid, httpsPort, httpPort, lsVersion, csrfToken}
+// Windows SSH 远程实例还会持续刷新同前缀的 .lease 心跳文件；按 max(jsonMtime, leaseMtime) 排序，
+// 让最新启动或有活跃 SSH 租约的实例自然排在最前。
+function hubFiles(daemonDir) {
+  const dir = daemonDir || path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
   let names = [];
   try { names = fs.readdirSync(dir).filter(n => /\.json$/.test(n)); } catch { return []; }
   return names
     .map(n => {
       const f = path.join(dir, n);
-      let mtime = 0;
-      try { mtime = fs.statSync(f).mtimeMs; } catch { /* 忽略 */ }
-      return { f, mtime };
+      let jsonMtime = 0;
+      let leaseMtime = 0;
+      try { jsonMtime = fs.statSync(f).mtimeMs; } catch { /* 忽略 */ }
+      try { leaseMtime = fs.statSync(f + '.lease').mtimeMs; } catch { /* 忽略 */ }
+      return { f, jsonMtime, activityMtime: Math.max(jsonMtime, leaseMtime) };
     })
-    .sort((a, b) => b.mtime - a.mtime)
+    .sort((a, b) => (b.activityMtime - a.activityMtime) || (b.jsonMtime - a.jsonMtime))
     .map(x => x.f);
 }
 
-function readHubDaemon() {
-  for (const f of hubFiles()) {
+function readHubDaemon(opts) {
+  const daemonDir = opts && opts.daemonDir;
+  const isPidAlive = (opts && opts.isPidAlive) || defaultIsPidAlive;
+  for (const f of hubFiles(daemonDir)) {
     let info = null;
     try { info = readJSON(f, null); } catch { info = null; }
     if (!info || !info.httpsPort) continue;
     const pid = Number(info.pid) || 0;
-    if (pid) { try { process.kill(pid, 0); } catch { continue; } }
+    if (pid && !isPidAlive(pid)) continue;
     return {
       pid,
       port: Number(info.httpsPort),
@@ -687,39 +758,93 @@ async function discoverLanguageServer(cfg) {
   return null;
 }
 
+function persistLanguageServer(cfg, hub) {
+  if (cfg && cfg._skipPersistLS) return;
+  const prevPort = cfg && cfg.languageServer && cfg.languageServer.httpsPort;
+  const prevToken = cfg && cfg.languageServer && cfg.languageServer.csrfToken;
+  if (prevPort === hub.port && prevToken === hub.csrfToken) return;
+  try {
+    const saved = deepMerge(readJSON(P.config(), {}), {
+      languageServer: { httpsPort: hub.port, csrfToken: hub.csrfToken, version: hub.version },
+    });
+    writeJSON(P.config(), saved);
+  } catch { /* 只读目录忽略 */ }
+}
+
+async function maybeSwitchToNewerHub(cfg) {
+  const daemonOpts = cfg && cfg._daemonOpts;
+  const probe = (cfg && cfg._probeCsrfPort) || probeCsrfPort;
+  const hub = readHubDaemon(daemonOpts);
+  if (!hub || !LS || !LS.ok) return LS;
+  if (hub.port === LS.httpsPort && (hub.csrfToken || '') === (LS.csrfToken || '')) return LS;
+  if (!await probe(hub.port, hub.csrfToken)) return LS;
+  const prevPort = LS.httpsPort;
+  const prevPid = LS.pid || '?';
+  LS = {
+    ok: true,
+    httpsPort: hub.port,
+    csrfToken: hub.csrfToken || '',
+    version: hub.version || '',
+    pid: hub.pid || 0,
+    hubFile: hub.hubFile || '',
+  };
+  persistLanguageServer(cfg, hub);
+  invalidateLsRuntimeCaches();
+  log(`检测到更新的语言服务，自动切换：127.0.0.1:${prevPort} (pid ${prevPid}) → 127.0.0.1:${hub.port} (pid ${hub.pid || '?'}，版本 ${hub.version || '?'})`);
+  return LS;
+}
+
 async function getLS(cfg) {
-  if (LS && LS.ok) return LS;
-  if (LS && !LS.ok && Date.now() - LS_FAILED_AT < LS_RETRY_MS) return LS;
-  let found = null;
-  // 0) Antigravity ≥ 2.33：daemon/hub_*.json 直接给出 httpsPort 与 csrfToken
-  const hub = readHubDaemon();
-  if (hub && await probeCsrfPort(hub.port, hub.csrfToken)) {
-    found = hub;
-    const prevPort = cfg.languageServer && cfg.languageServer.httpsPort;
-    if (prevPort !== hub.port || (cfg.languageServer && cfg.languageServer.csrfToken) !== hub.csrfToken) {
-      try {
-        const saved = deepMerge(readJSON(P.config(), {}), { languageServer: { httpsPort: hub.port, csrfToken: hub.csrfToken, version: hub.version } });
-        writeJSON(P.config(), saved);
-      } catch { /* 只读目录忽略 */ }
+  const now = (cfg && typeof cfg._now === 'function') ? cfg._now() : Date.now();
+  const refreshMs = (cfg && typeof cfg._lsRefreshMs === 'number') ? cfg._lsRefreshMs : LS_REFRESH_MS;
+  const daemonOpts = cfg && cfg._daemonOpts;
+  const isPidAlive = (daemonOpts && daemonOpts.isPidAlive) || defaultIsPidAlive;
+  const probe = (cfg && cfg._probeCsrfPort) || probeCsrfPort;
+
+  if (LS && LS.ok) {
+    if (now - LS_CHECKED_AT < refreshMs) return LS;
+    LS_CHECKED_AT = now;
+    if (LS.pid && !isPidAlive(LS.pid)) {
+      log(`当前语言服务进程已退出（pid ${LS.pid}，端口 ${LS.httpsPort}），重新探测 daemon/*.json`);
+      LS = null;
+      LS_FAILED_AT = 0;
+    } else {
+      if (!LS_SWITCHING) {
+        LS_SWITCHING = maybeSwitchToNewerHub(cfg).finally(() => { LS_SWITCHING = null; });
+      }
+      return await LS_SWITCHING;
     }
   }
-  const remembered = cfg.languageServer && cfg.languageServer.httpsPort;
-  if (!found && remembered && await probeCsrfPort(remembered, (cfg.languageServer && cfg.languageServer.csrfToken) || '')) {
+  if (LS && !LS.ok && now - LS_FAILED_AT < LS_RETRY_MS) return LS;
+  let found = null;
+  // 0) Antigravity ≥ 2.33：daemon/hub_*.json 或 ls_*.json 直接给出 httpsPort 与 csrfToken
+  const hub = readHubDaemon(daemonOpts);
+  if (hub && await probe(hub.port, hub.csrfToken)) {
+    found = hub;
+    persistLanguageServer(cfg, hub);
+  }
+  const remembered = cfg && cfg.languageServer && cfg.languageServer.httpsPort;
+  if (!found && remembered && await probe(remembered, (cfg.languageServer && cfg.languageServer.csrfToken) || '')) {
     found = { ...cfg.languageServer, port: remembered };
   }
-  if (!found) {
+  if (!found && !(cfg && cfg._skipProcessScan)) {
     found = await discoverLanguageServer(cfg);
-    if (found) {
-      const saved = deepMerge(readJSON(P.config(), {}), { languageServer: { httpsPort: found.port, csrfToken: found.csrfToken, version: found.version } });
-      writeJSON(P.config(), saved);
-    }
+    if (found) persistLanguageServer(cfg, found);
   }
   if (!found) {
     LS = { ok: false, error: '未发现 language_server.exe（Antigravity 未运行？）' };
-    LS_FAILED_AT = Date.now();
+    LS_FAILED_AT = now;
     return LS;
   }
-  LS = { ok: true, httpsPort: found.port || found.httpsPort, csrfToken: found.csrfToken || '', version: found.version || '' };
+  LS = {
+    ok: true,
+    httpsPort: found.port || found.httpsPort,
+    csrfToken: found.csrfToken || '',
+    version: found.version || '',
+    pid: found.pid || 0,
+    hubFile: found.hubFile || '',
+  };
+  LS_CHECKED_AT = now;
   return LS;
 }
 
@@ -777,6 +902,7 @@ async function lsRpc(cfg, method, body) {
     log(`LS 连接异常（${code || e.httpStatus}），重置并重探最新 hub_*.json`);
     LS = null;
     LS_FAILED_AT = 0;
+    LS_CHECKED_AT = 0;
     ls = await getLS(cfg);
     if (!ls.ok) throw new Error(ls.error);
     return lsRpcOnce(ls, method, body);
@@ -1002,6 +1128,7 @@ async function sessionIndex(cfg) {
       const isSideQuestion = trajectoryType === 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION';
       const ws = (s.workspaces && s.workspaces[0] && s.workspaces[0].workspaceFolderAbsoluteUri) || '';
       const title = (s.annotations && s.annotations.title) || s.summary || '';
+      const permissionPreset = (s.annotations && s.annotations.permissionPreset) || '';
       let cwd = ws.replace(/^file:\/\//, '').replace(/^\/([a-zA-Z]:)/, '$1');
       if (!cwd && md.projectId && md.projectId !== 'outside-of-project') cwd = projectFolder(md.projectId);
       const fresh = {
@@ -1012,6 +1139,7 @@ async function sessionIndex(cfg) {
         isSideQuestion,
         trajectoryType,
         title: shortTitle(title || ''),
+        permissionPreset,
         cwd,
         projectId: md.projectId || '',
         createdAt: s.createdTime || md.createdAt || null,
@@ -1028,6 +1156,7 @@ async function sessionIndex(cfg) {
           isSideQuestion: Boolean(fresh.isSideQuestion || old.isSideQuestion),
           trajectoryType: fresh.trajectoryType || old.trajectoryType || '',
           title: (fresh.title && fresh.title.length > 1) ? fresh.title : old.title,
+          permissionPreset: fresh.permissionPreset || old.permissionPreset || '',
           cwd: old.cwd || fresh.cwd,
           projectId: old.projectId || fresh.projectId,
           updatedAt: String(fresh.updatedAt || '') > String(old.updatedAt || '') ? fresh.updatedAt : old.updatedAt,
@@ -2222,7 +2351,7 @@ async function createThread(cfg, opts = {}) {
   const prefs = prefsOf(null);
   try { await modelTable(cfg); } catch { /* 语言服务暂时不可用时退回静态表 */ }
   const want = normalizeWant(opts.model || st.model || opts.base || prefs.model, opts.effort || st.effort || prefs.effort);
-  const mode = opts.permissionMode || st.permissionMode || prefs.permissionMode || 'full-access';
+  const mode = opts.permissionMode || st.permissionMode || readHostDefaultPermissionMode() || prefs.permissionMode || 'full-access';
 
   // 目录 / 项目：projectId 可以是项目 id，也可以是路径；只有目录就归属到对应项目（没有就建一个）
   let projectId = opts.projectId || opts.project || st.projectId || '';
@@ -2240,6 +2369,7 @@ async function createThread(cfg, opts = {}) {
   const { modelName, planModel, executeModel } = await resolveModel(cfg, want);
   body.requestedModel = planModel || PLAN_MODEL_FALLBACK;
   await lsRpc(cfg, 'StartCascade', body);
+  if (mode) await syncConversationPermissionPreset(cfg, cascadeId, mode);
   invalidateTrajCache();
   const text = opts.text || opts.prompt || opts.message;
   const wantFull = want || modelName;
@@ -3254,14 +3384,17 @@ async function threadState(cfg, cascadeId, title) {
   // 轨迹里「真正在跑」的模型优先于 Orchestrator 路由名（桌面也是这么显示的）
   const shownModel = traj.shownModel || traj.effective || traj.model;
   const base = modelBaseOf(ownPrefs.model) || modelBaseOf(shownModel) || null;
+  const serverPresetMode = PRESET_TO_MODE[(self && self.permissionPreset) || '']
+    || PRESET_TO_MODE[traj.permissionPreset || '']
+    || null;
   const explicitPolicyMode = traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER' ? 'full-access'
     : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF' ? 'read-only'
     : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO' ? 'auto-decide'
-    : traj.autoPolicy === 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX' ? 'auto'
     : null;
-  const mode = ownPrefs.permissionMode
-    || PRESET_TO_MODE[traj.permissionPreset]
+  const mode = serverPresetMode
+    || ownPrefs.permissionMode
     || explicitPolicyMode
+    || readHostDefaultPermissionMode()
     || defaultPrefs.permissionMode
     || 'full-access';
   return {
@@ -3417,13 +3550,27 @@ function readBody(req, limit = 1 << 20) {
   });
 }
 
+let AGY_UPDATER = null;
+function getAgyUpdater(cfg) {
+  if (!AGY_UPDATER) {
+    AGY_UPDATER = createAgyUpdater({
+      dataDir: DATA,
+      log,
+      getLsInfo: async () => {
+        try { return await getLS(cfg || loadConfig()); } catch { return null; }
+      },
+    });
+  }
+  return AGY_UPDATER;
+}
+
 let V2_ENGINE = null;
 function v2Engine() {
   if (!V2_ENGINE) {
     V2_ENGINE = createTimelineV2({
       lsRpc, sessionIndex, readProjects, projectForPath, modelTable, baseById,
       nameOfEnum, modelBaseOf, effortOf, familyOfModel, ORCH_BY_FAMILY,
-      PRESET_TO_MODE, prefsMap, photoAttachment, uriToPath, shortPath,
+      PRESET_TO_MODE, readHostDefaultPermissionMode, prefsMap, photoAttachment, uriToPath, shortPath,
       readUri, prettyJson, textOf, cmdPurpose, humanErrorText, shortTitle,
       toMs, goneMark, goneHas, childMeta, resolveSideQuestionMeta,
       listBackgroundTasks: cachedBackgroundTasks,
@@ -4028,6 +4175,42 @@ async function handleV2Route(req, res, cfg, route, url, s) {
       rates: powertoolsBridge.getRatesStatus(),
     });
   }
+  if (req.method === 'GET' && route === '/api/v2/system/updates') {
+    const force = url.searchParams.get('force') === '1' || url.searchParams.get('refresh') === '1';
+    const updater = getAgyUpdater(cfg);
+    const snap = await updater.checkUpdates({ force });
+    return send(res, 200, snap);
+  }
+  if (req.method === 'POST' && route === '/api/v2/system/updates/check') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    const updater = getAgyUpdater(cfg);
+    const snap = await updater.checkUpdates({ force: true });
+    return send(res, 200, snap);
+  }
+  if (req.method === 'POST' && route === '/api/v2/system/updates/upgrade') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止触发系统升级');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    const target = String((body && body.target) || '').trim();
+    const updater = getAgyUpdater(cfg);
+    const r = updater.startUpgrade(target);
+    if (!r.ok) return fail(res, r.statusCode || 400, r.error || '无法启动升级');
+    return send(res, r.statusCode || 202, r.snapshot);
+  }
+  if (req.method === 'POST' && route === '/api/v2/system/updates/cleanup') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止清理旧版本');
+    const updater = getAgyUpdater(cfg);
+    const resClean = updater.runCleanupOldVersions();
+    return send(res, 200, {
+      status: 'ok',
+      removedCount: resClean.removed.length,
+      freedBytes: resClean.freedBytes,
+      freedLabel: resClean.freedLabel,
+      ...resClean.snapshot,
+    });
+  }
   if (req.method === 'GET' && route === '/api/v2/threads') {
     const q = url.searchParams.get('q') || '';
     const limit = Number(url.searchParams.get('limit')) || 100;
@@ -4178,9 +4361,11 @@ async function handleV2Route(req, res, cfg, route, url, s) {
       if (body.effort !== undefined && patch.effort === undefined) patch.effort = body.effort;
       if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
       savePrefs(id === '_default' ? null : id, patch);
-      if (id !== '_default' && patch.permissionMode) savePrefs(null, { permissionMode: patch.permissionMode });
+      if (id !== '_default' && patch.permissionMode) {
+        await syncConversationPermissionPreset(cfg, id, patch.permissionMode);
+      }
       const p = prefsOf(id === '_default' ? null : id);
-      return send(res, 200, { status: 'ok', model: p.model || null, effort: p.effort || null, permissionMode: p.permissionMode || 'full-access' });
+      return send(res, 200, { status: 'ok', model: p.model || null, effort: p.effort || null, permissionMode: p.permissionMode || readHostDefaultPermissionMode() || 'full-access' });
     }
   }
   if (/^\/api\/v2\/events\//.test(route)) return fail(res, 400, '事件流需要 WebSocket 升级');
@@ -4700,7 +4885,7 @@ async function handle(req, res, cfg) {
         default_model: modelBaseOf(dm),
         model: modelBaseOf(dm),
         effort: effortOf(dm, dp.effort) || 'high',
-        permissionMode: dp.permissionMode || 'full-access',
+        permissionMode: readHostDefaultPermissionMode() || dp.permissionMode || 'full-access',
         serviceTier: dp.serviceTier || null,
       });
     }
@@ -5229,13 +5414,15 @@ async function remoteAction(res, cfg, body) {
     if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
     if (body.serviceTier !== undefined) patch.serviceTier = body.serviceTier;
     savePrefs(threadId === '_default' ? null : threadId, patch);
-    if (threadId !== '_default' && patch.permissionMode) savePrefs(null, { permissionMode: patch.permissionMode });
+    if (threadId !== '_default' && patch.permissionMode) {
+      await syncConversationPermissionPreset(cfg, threadId, patch.permissionMode);
+    }
     const p = prefsOf(threadId === '_default' ? null : threadId);
     return send(res, 200, {
       status: 'ok',
       model: p.model || modelBaseOf(AGY_DEFAULT_MODEL),
       effort: p.effort || 'high',
-      permissionMode: p.permissionMode || 'full-access',
+      permissionMode: p.permissionMode || readHostDefaultPermissionMode() || 'full-access',
       serviceTier: p.serviceTier || null,
     });
   }
@@ -6063,7 +6250,10 @@ async function cmdServe() {
   const uiServer = startSidecarUiServer(cfg, { port, startedAt, startedMs });
   const ls = await getLS(cfg);
   log(ls.ok ? `语言服务：127.0.0.1:${ls.httpsPort}（版本 ${ls.version || '未知'}）` : `语言服务：${ls.error}`);
+  const updater = getAgyUpdater(cfg);
+  updater.startScheduler();
   const shutdown = () => {
+    try { updater.stopScheduler(); } catch {}
     try { flushFilesStoreSync(); } catch {}
     try { flushSessionsSync(); } catch {}
     try { fs.unlinkSync(P.runtime()); } catch {}
@@ -6371,6 +6561,12 @@ module.exports = {
   createWsV2Tracker,
   buildWsV2Frame,
   nextWsV2LoadEarlierWindow,
+  hubFiles,
+  readHubDaemon,
+  getLS,
+  resetLsCacheForTest,
+  readHostDefaultPermissionMode,
+  syncConversationPermissionPreset,
   powertoolsBridge,
 };
 
