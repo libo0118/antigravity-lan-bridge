@@ -147,3 +147,10 @@ test('createAgyUpdater 定时节流查版本、手动升级 CLI 并在升级后�
   assert.equal(s2.cleanup.count, 0);
   assert.equal(fs.existsSync(path.join(home, '.antigravity-hub-server', 'bin', '2.36.0-x64')), false);
 });
+
+test('studio-app.js: openAgyVersionModal 在手机端使用 setSidebarOpen(false) 且以对象参数调用 openModal', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'studio-app.js'), 'utf8');
+  assert.doesNotMatch(src, /\bcloseSidebar\s*\(/);
+  assert.match(src, /function openAgyVersionModal\(\)[\s\S]{0,120}setSidebarOpen\(false\)/);
+  assert.match(src, /function openAgyVersionModal\(\)[\s\S]{0,8000}openModal\(wrap,\s*\{\s*maxWidth:/);
+});

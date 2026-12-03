@@ -1669,7 +1669,7 @@
   }
 
   function openAgyVersionModal() {
-    if (isMobileLayout()) closeSidebar();
+    if (isSidebarDrawerLayout()) setSidebarOpen(false);
     const wrap = document.createElement('div');
     let busyCheck = false;
     let busyClean = false;
@@ -1801,7 +1801,7 @@
 
     S.verModalRefresh = renderBody;
     renderBody();
-    const backdrop = openModal(wrap, 'modal-settings');
+    const backdrop = openModal(wrap, { maxWidth: '520px' });
     const origClose = S.modalCloseFn;
     S.modalCloseFn = () => {
       if (S.verModalRefresh === renderBody) S.verModalRefresh = null;
