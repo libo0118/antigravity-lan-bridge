@@ -87,6 +87,184 @@ function parseLatestFromChangelog(markdown, sectionTitle) {
   return m ? m[1] : '';
 }
 
+function httpHeadInfo(url, timeoutMs = 15000, maxRedirects = 4) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method: 'HEAD', timeout: timeoutMs, headers: { 'user-agent': 'antigravity-lan-bridge/0.1' } }, res => {
+      res.resume();
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
+        const next = new URL(res.headers.location, url).toString();
+        return httpHeadInfo(next, timeoutMs, maxRedirects - 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) return reject(new Error(`HEAD HTTP ${res.statusCode}`));
+      const len = Number(res.headers['content-length']) || 0;
+      const acceptRanges = String(res.headers['accept-ranges'] || '').toLowerCase().includes('bytes');
+      resolve({ url, size: len, acceptRanges });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('HEAD timeout')));
+    req.end();
+  });
+}
+
+function downloadRangeChunk(url, start, end, chunkPath, onBytes, stallMs = 45000, maxRedirects = 4) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let received = 0;
+    const expected = end - start + 1;
+    const ws = fs.createWriteStream(chunkPath);
+    let stallTimer = null;
+    const resetStall = req => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { req.destroy(new Error('chunk stall timeout')); } catch { /* ignore */ }
+        try { ws.destroy(); } catch { /* ignore */ }
+        reject(new Error(`分片超时 (${start}-${end})`));
+      }, stallMs);
+    };
+
+    const req = https.get(url, {
+      headers: { 'user-agent': 'antigravity-lan-bridge/0.1', range: `bytes=${start}-${end}` },
+    }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
+        if (stallTimer) clearTimeout(stallTimer);
+        res.resume();
+        ws.destroy();
+        const next = new URL(res.headers.location, url).toString();
+        return downloadRangeChunk(next, start, end, chunkPath, onBytes, stallMs, maxRedirects - 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 206 && res.statusCode !== 200) {
+        if (stallTimer) clearTimeout(stallTimer);
+        res.resume();
+        ws.destroy();
+        settled = true;
+        return reject(new Error(`Range HTTP ${res.statusCode}`));
+      }
+      res.on('data', chunk => {
+        if (settled) return;
+        received += chunk.length;
+        resetStall(req);
+        if (typeof onBytes === 'function') onBytes(chunk.length);
+        if (!ws.write(chunk)) {
+          res.pause();
+          ws.once('drain', () => { if (!settled) res.resume(); });
+        }
+      });
+      res.on('error', err => {
+        if (settled) return;
+        settled = true;
+        if (stallTimer) clearTimeout(stallTimer);
+        ws.destroy();
+        reject(err);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        if (stallTimer) clearTimeout(stallTimer);
+        ws.end(() => {
+          if (settled) return;
+          settled = true;
+          if (received !== expected) {
+            return reject(new Error(`分片长度不匹配 (${received}/${expected})`));
+          }
+          resolve();
+        });
+      });
+    });
+    resetStall(req);
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer) clearTimeout(stallTimer);
+      ws.destroy();
+      reject(err);
+    });
+    ws.on('error', err => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer) clearTimeout(stallTimer);
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(err);
+    });
+  });
+}
+
+async function downloadFileParallel(url, destPath, tmpDir, onLog, concurrency = 6) {
+  const head = await httpHeadInfo(url, 15000);
+  if (!head.acceptRanges || head.size < 8 * 1024 * 1024) {
+    throw new Error('range_unavailable');
+  }
+  const total = head.size;
+  const partSize = Math.ceil(total / concurrency);
+  const parts = [];
+  for (let i = 0; i < concurrency; i++) {
+    const start = i * partSize;
+    if (start >= total) break;
+    const end = Math.min(total - 1, start + partSize - 1);
+    parts.push({ i, start, end, file: path.join(tmpDir, `part-${i}.bin`) });
+  }
+  let downloaded = 0;
+  const startedAt = Date.now();
+  let lastLogAt = 0;
+  const reportProgress = () => {
+    const now = Date.now();
+    if (now - lastLogAt < 2000 && downloaded < total) return;
+    lastLogAt = now;
+    const pct = Math.min(100, Math.round((downloaded / total) * 100));
+    const sec = Math.max(0.2, (now - startedAt) / 1000);
+    const speed = formatBytesMB(downloaded / sec) + '/s';
+    onLog(`并发下载 (${parts.length} 路)：${pct}% · ${formatBytesMB(downloaded)} / ${formatBytesMB(total)} · ${speed}\n`);
+  };
+
+  onLog(`开始 ${parts.length} 路并发分片下载（总计 ${formatBytesMB(total)}）…\n`);
+  await Promise.all(parts.map(async p => {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      let attemptBytes = 0;
+      try {
+        await downloadRangeChunk(head.url, p.start, p.end, p.file, n => {
+          attemptBytes += n;
+          downloaded += n;
+          reportProgress();
+        });
+        return;
+      } catch (e) {
+        downloaded = Math.max(0, downloaded - attemptBytes);
+        lastErr = e;
+        if (attempt < 3) {
+          onLog(`分片 #${p.i + 1} 重试 (${attempt}/3)：${e.message}\n`);
+          await new Promise(r => setTimeout(r, 1500 * attempt));
+        }
+      }
+    }
+    throw lastErr || new Error(`分片 #${p.i + 1} 下载失败`);
+  }));
+
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(destPath);
+    out.on('error', reject);
+    (async () => {
+      try {
+        for (const p of parts) {
+          await new Promise((resPipe, rejPipe) => {
+            const rs = fs.createReadStream(p.file);
+            rs.on('error', rejPipe);
+            rs.on('end', resPipe);
+            rs.pipe(out, { end: false });
+          });
+          try { fs.unlinkSync(p.file); } catch { /* ignore */ }
+        }
+        out.end(resolve);
+      } catch (e) {
+        out.destroy();
+        reject(e);
+      }
+    })();
+  });
+  const totalSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+  onLog(`下载完成（${formatBytesMB(total)}，平均 ${formatBytesMB(total / totalSec)}/s）\n`);
+}
+
 function httpGetText(url, timeoutMs = 15000, maxRedirects = 4) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { timeout: timeoutMs, headers: { 'user-agent': 'antigravity-lan-bridge/0.1' } }, res => {
@@ -326,7 +504,18 @@ function createAgyUpdater(opts = {}) {
     try { ls = await getLsInfo(); } catch { ls = null; }
     const appCurrent = normalizeSemver(ls && ls.version);
     const hubFile = String((ls && ls.hubFile) || '');
-    const isSshLs = Boolean(hubFile && fs.existsSync(hubFile + '.lease'));
+    let isSshLs = false;
+    if (hubFile) {
+      const leaseFile = hubFile + '.lease';
+      try {
+        const st = fs.statSync(leaseFile);
+        const fresh = (nowFn() - st.mtimeMs) < 10 * 60 * 1000;
+        const leaseTxt = fs.readFileSync(leaseFile, 'utf8').trim();
+        const leasePid = Number(leaseTxt.split(/\s+/)[1]) || 0;
+        const lsPid = Number(ls && ls.pid) || 0;
+        isSshLs = fresh && (!lsPid || !leasePid || leasePid === lsPid);
+      } catch { isSshLs = false; }
+    }
 
     const cliBin = findCliBin();
     let cliCurrent = '';
@@ -531,94 +720,131 @@ function createAgyUpdater(opts = {}) {
     log(upgrade.message);
   }
 
+  function findPresyncedHubBinary(targetVer) {
+    const v = normalizeSemver(targetVer);
+    if (!v) return '';
+    const archTag = arch === 'arm64' ? 'arm64' : 'x64';
+    const p = path.join(homedir, '.antigravity-hub-server', 'bin', `${v}-${archTag}`, 'language_server');
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && st.size > 10 * 1024 * 1024) return p;
+    } catch { /* ignore */ }
+    return '';
+  }
+
   async function executeAppUpgrade() {
     if (platform !== 'linux') {
       throw new Error('非 Linux 宿主机请直接在桌面端菜单点击升级，或通过官方链接下载安装包');
     }
-    if (!state.app.downloadUrl) {
+    if (!state.app.downloadUrl && !state.app.latest) {
       await checkUpdates({ force: true });
     }
     const url = state.app.downloadUrl;
     const targetVer = state.app.latest || '';
-    if (!url || !targetVer) throw new Error('未获取到官方 Linux 安装包下载地址');
-    if (!/^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-hub\//.test(url)) {
-      throw new Error('下载地址校验未通过');
-    }
+    if (!targetVer) throw new Error('未获取到官方最新版本号');
 
     const fromVersion = state.app.current || '';
     upgrade.fromVersion = fromVersion;
-    upgrade.message = `正在下载 Antigravity v${targetVer} 安装包…`;
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-app-upgrade-'));
-    const tarPath = path.join(tmpDir, 'Antigravity.tar.gz');
-    const extractDir = path.join(tmpDir, 'extract');
-    fs.mkdirSync(extractDir, { recursive: true });
+    const presyncedBin = findPresyncedHubBinary(targetVer);
+    const optParent = path.join(homedir, '.local', 'opt', 'antigravity');
+    const targetDir = path.join(optParent, 'Antigravity-x64');
+    const targetLsBin = path.join(targetDir, 'resources', 'bin', 'language_server');
 
-    try {
-      appendLog(`$ curl -fSL ${url}\n`);
-      await runSpawnCapture('curl', ['-fSL', '--max-time', '240', '-o', tarPath, url], 250000);
-      upgrade.message = `正在解压并安装 v${targetVer}…`;
-      appendLog('$ tar -xzf Antigravity.tar.gz\n');
-      await runSpawnCapture('tar', ['-xzf', tarPath, '-C', extractDir], 60000);
+    if (presyncedBin) {
+      upgrade.message = `发现本机已同步 v${targetVer} 引擎，直接原地升级…`;
+      appendLog(`发现本机已同步的 v${targetVer} 二进制：${presyncedBin}\n跳过 205 MB 网络下载，直接原地更新…\n`);
+      fs.mkdirSync(path.dirname(targetLsBin), { recursive: true });
+      const tmpBin = `${targetLsBin}.new-${Date.now()}`;
+      fs.copyFileSync(presyncedBin, tmpBin);
+      fs.chmodSync(tmpBin, 0o755);
+      fs.renameSync(tmpBin, targetLsBin);
+      try { fs.writeFileSync(path.join(targetDir, '.version'), `${targetVer}\n`, 'utf8'); } catch { /* ignore */ }
+      appendLog(`已原子替换：${targetLsBin}\n`);
+    } else {
+      if (!url) throw new Error('未获取到官方 Linux 安装包下载地址');
+      if (!/^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-hub\//.test(url)) {
+        throw new Error('下载地址校验未通过');
+      }
+      upgrade.message = `正在下载 Antigravity v${targetVer} 安装包…`;
 
-      const entries = fs.readdirSync(extractDir);
-      const extractedRoot = entries.length === 1 && fs.statSync(path.join(extractDir, entries[0])).isDirectory()
-        ? path.join(extractDir, entries[0])
-        : extractDir;
-      const optParent = path.join(homedir, '.local', 'opt', 'antigravity');
-      const targetDir = path.join(optParent, 'Antigravity-x64');
-      const backupDir = `${targetDir}.bak-${Date.now()}`;
-      fs.mkdirSync(optParent, { recursive: true });
-      if (fs.existsSync(targetDir)) fs.renameSync(targetDir, backupDir);
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-app-upgrade-'));
+      const tarPath = path.join(tmpDir, 'Antigravity.tar.gz');
+      const extractDir = path.join(tmpDir, 'extract');
+      fs.mkdirSync(extractDir, { recursive: true });
+
       try {
-        fs.renameSync(extractedRoot, targetDir);
-      } catch (e) {
-        // 跨分区 rename 回退 cp -a
-        await runSpawnCapture('cp', ['-a', extractedRoot, targetDir], 60000);
-      }
-      if (fs.existsSync(backupDir)) {
-        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      }
-      appendLog(`已更新目录：${targetDir}\n`);
-
-      // 同步更新 systemd antigravity-ls.service 版本参数
-      const unitFile = path.join(homedir, '.config', 'systemd', 'user', 'antigravity-ls.service');
-      if (fs.existsSync(unitFile)) {
-        const prevUnit = fs.readFileSync(unitFile, 'utf8');
-        const nextUnit = prevUnit.replace(/--override_ide_version=\d+\.\d+\.\d+/, `--override_ide_version=${targetVer}`);
-        if (nextUnit !== prevUnit) {
-          fs.writeFileSync(unitFile, nextUnit, 'utf8');
-          await execText('systemctl', ['--user', 'daemon-reload'], { timeout: 10000 }).catch(() => {});
-          appendLog(`已更新 systemd 服务版本参数为 ${targetVer}\n`);
-        }
         try {
-          const act = await execText('systemctl', ['--user', 'is-active', 'antigravity-ls.service'], { timeout: 5000 });
-          if (String(act.stdout || '').trim() === 'active') {
-            appendLog('$ systemctl --user restart antigravity-ls.service\n');
-            await execText('systemctl', ['--user', 'restart', 'antigravity-ls.service'], { timeout: 20000 });
-          }
-        } catch { /* 若当前走 SSH 实例未启动该服务则不打扰 */ }
-      }
+          await downloadFileParallel(url, tarPath, tmpDir, msg => appendLog(msg), 6);
+        } catch (dlErr) {
+          appendLog(`并发分片下载回退到 curl 断点续传：${dlErr.message}\n$ curl -fSL -C - ${url}\n`);
+          await runSpawnCapture(
+            'curl',
+            ['-fSL', '-C', '-', '--connect-timeout', '20', '--speed-limit', '10240', '--speed-time', '60', '--max-time', '1800', '-o', tarPath, url],
+            1820000
+          );
+        }
+        upgrade.message = `正在解压并安装 v${targetVer}…`;
+        appendLog('$ tar -xzf Antigravity.tar.gz\n');
+        await runSpawnCapture('tar', ['-xzf', tarPath, '-C', extractDir], 120000);
 
-      const cleaned = cleanupOldVersions({ homedir, activeAppVersion: state.app.current, latestInstalledAppVersion: targetVer });
-      if (cleaned.removed.length) {
-        appendLog(`已自动清理 ${cleaned.removed.length} 个旧版本残留，释放 ${formatBytesMB(cleaned.freedBytes)}\n`);
+        const entries = fs.readdirSync(extractDir);
+        const extractedRoot = entries.length === 1 && fs.statSync(path.join(extractDir, entries[0])).isDirectory()
+          ? path.join(extractDir, entries[0])
+          : extractDir;
+        const backupDir = `${targetDir}.bak-${Date.now()}`;
+        fs.mkdirSync(optParent, { recursive: true });
+        if (fs.existsSync(targetDir)) fs.renameSync(targetDir, backupDir);
+        try {
+          fs.renameSync(extractedRoot, targetDir);
+        } catch (e) {
+          await runSpawnCapture('cp', ['-a', extractedRoot, targetDir], 120000);
+        }
+        if (fs.existsSync(backupDir)) {
+          try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        try { fs.writeFileSync(path.join(targetDir, '.version'), `${targetVer}\n`, 'utf8'); } catch { /* ignore */ }
+        appendLog(`已更新目录：${targetDir}\n`);
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-
-      upgrade.toVersion = targetVer;
-      if (state.app.mode !== 'ssh-remote') {
-        state.app.current = targetVer;
-        state.app.hasUpdate = false;
-      }
-      const cleanNote = cleaned.removed.length ? `；已清理旧版 ${formatBytesMB(cleaned.freedBytes)}` : '';
-      upgrade.message = state.app.mode === 'ssh-remote'
-        ? `本机 Antigravity 安装包已更新至 v${targetVer}（当前运行 Windows SSH 实例，请同步更新桌面端并重连 SSH${cleanNote}）`
-        : `Antigravity 服务已升级至 v${targetVer}${cleanNote}`;
-      saveCache();
-      log(upgrade.message);
-    } finally {
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
+
+    // 同步更新 systemd antigravity-ls.service 版本参数并在活跃时重启
+    const unitFile = path.join(homedir, '.config', 'systemd', 'user', 'antigravity-ls.service');
+    if (fs.existsSync(unitFile)) {
+      const prevUnit = fs.readFileSync(unitFile, 'utf8');
+      const nextUnit = prevUnit.replace(/--override_ide_version=\d+\.\d+\.\d+/, `--override_ide_version=${targetVer}`);
+      if (nextUnit !== prevUnit) {
+        fs.writeFileSync(unitFile, nextUnit, 'utf8');
+        await execText('systemctl', ['--user', 'daemon-reload'], { timeout: 10000 }).catch(() => {});
+        appendLog(`已更新 systemd 服务版本参数为 ${targetVer}\n`);
+      }
+      try {
+        const act = await execText('systemctl', ['--user', 'is-active', 'antigravity-ls.service'], { timeout: 5000 });
+        if (String(act.stdout || '').trim() === 'active') {
+          appendLog('$ systemctl --user restart antigravity-ls.service\n');
+          await execText('systemctl', ['--user', 'restart', 'antigravity-ls.service'], { timeout: 25000 });
+        }
+      } catch { /* 若当前走 SSH 实例未启动该服务则不打扰 */ }
+    }
+
+    const cleaned = cleanupOldVersions({ homedir, activeAppVersion: targetVer, latestInstalledAppVersion: targetVer });
+    if (cleaned.removed.length) {
+      appendLog(`已自动清理 ${cleaned.removed.length} 个旧版本残留，释放 ${formatBytesMB(cleaned.freedBytes)}\n`);
+    }
+
+    upgrade.toVersion = targetVer;
+    if (state.app.mode !== 'ssh-remote') {
+      state.app.current = targetVer;
+      state.app.hasUpdate = false;
+    }
+    const cleanNote = cleaned.removed.length ? `；已清理旧版 ${formatBytesMB(cleaned.freedBytes)}` : '';
+    upgrade.message = state.app.mode === 'ssh-remote'
+      ? `本机 Antigravity 安装包已更新至 v${targetVer}（当前运行 Windows SSH 实例，请同步更新桌面端并重连 SSH${cleanNote}）`
+      : `Antigravity 服务已升级至 v${targetVer}${presyncedBin ? '（复用本机已同步包，0 流量秒升）' : ''}${cleanNote}`;
+    saveCache();
+    log(upgrade.message);
   }
 
   function startUpgrade(target) {

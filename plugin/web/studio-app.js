@@ -51,6 +51,8 @@
   };
 
   const MAX_IMAGES = 4;
+  const MAX_ATTACHMENTS = 8;
+  const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024;
   const FILE_BATCH_SIZE = 40;
   const THREAD_POLL_MS = 15000;
   const SUBAGENT_POLL_MS = 2500;
@@ -142,6 +144,9 @@
     agyUpdates: null,
     agyLastUpgradeFinishAt: 0,
     verModalRefresh: null,
+    queuedCollapsed: false,
+    queuedEditingId: '',
+    queuedBusyIds: new Set(),
     subagentTimer: null,
     sideQuestionTimer: null,
     bgSuspended: false,
@@ -1548,6 +1553,7 @@
     S.inspectorTabSig = '';
     stopSideQuestionPoll();
     renderBtwBar(null);
+    renderQueuedBar(null);
     renderBtwReferences();
     renderAttachments();
     S.bgTasksExpanded = false;
@@ -2495,6 +2501,243 @@
     setVisible(bar, true);
   }
 
+  async function fetchUrlAsDataUrl(url, fallbackMime = 'image/jpeg') {
+    const resp = await fetch(withBase(url), { credentials: 'same-origin' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ dataUrl: String(reader.result || ''), mime: blob.type || fallbackMime });
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function renderQueuedBar(thread) {
+    const bar = $('queued-bar');
+    if (!bar) return;
+    const list = (thread && Array.isArray(thread.queuedMessages)) ? thread.queuedMessages : [];
+    if (!list.length) {
+      S.queuedEditingId = '';
+      setVisible(bar, false);
+      bar.innerHTML = '';
+      return;
+    }
+    if (S.queuedEditingId && !list.some(x => x.id === S.queuedEditingId)) {
+      S.queuedEditingId = '';
+    }
+    setVisible(bar, true);
+    bar.classList.toggle('is-collapsed', Boolean(S.queuedCollapsed));
+    const readonly = isReadonly();
+
+    const rowsHtml = list.map(item => {
+      const qid = String(item.id || '');
+      const busy = S.queuedBusyIds.has(qid);
+      const imgs = Array.isArray(item.images) ? item.images : [];
+      const qFiles = Array.isArray(item.files) ? item.files : [];
+      const refs = Array.isArray(item.textBlocks) ? item.textBlocks : [];
+      const isEditing = S.queuedEditingId === qid;
+
+      if (isEditing) {
+        return `<div class="queued-item is-editing" data-qid="${esc(qid)}">` +
+          `<textarea class="queued-edit-ta" data-q-edit-input="${esc(qid)}" rows="2">${esc(item.text || '')}</textarea>` +
+          `<div class="queued-edit-btns">` +
+            `<button class="ver-btn" type="button" data-q-action="cancel-edit" data-qid="${esc(qid)}">取消</button>` +
+            `<button class="ver-btn ver-btn-primary" type="button" data-q-action="save-edit" data-qid="${esc(qid)}"${busy ? ' disabled' : ''}>${busy ? '保存中…' : '保存'}</button>` +
+          `</div>` +
+        `</div>`;
+      }
+
+      const thumbHtml = imgs.length
+        ? `<button class="queued-thumb-wrap" type="button" data-q-action="preview-img" data-qid="${esc(qid)}" title="查看附带图片">` +
+            `<img src="${esc(withBase(imgs[0].url))}" alt="${esc(imgs[0].name || '图片')}">` +
+            (imgs.length > 1 ? `<span class="queued-thumb-more">+${imgs.length - 1}</span>` : '') +
+          `</button>`
+        : '';
+
+      const metaParts = [];
+      for (const qf of qFiles) {
+        metaParts.push(`<span class="queued-ref-tag">📎 ${esc(qf.name || '附件')}</span>`);
+      }
+      if (refs.length) metaParts.push(`<span class="queued-ref-tag">引用 ${refs.length} 条</span>`);
+      if (item.error) metaParts.push(`<span class="queued-err-tag">发送失败：${esc(item.error)}</span>`);
+      const metaHtml = metaParts.length ? `<div class="queued-meta-row">${metaParts.join('')}</div>` : '';
+      const displayText = item.text || (qFiles.length ? `[文件 ×${qFiles.length}]` : (imgs.length ? `[图片 ×${imgs.length}]` : (refs.length ? `[引用 ×${refs.length}]` : '')));
+
+      const actionsHtml = readonly ? '' : (
+        `<div class="queued-actions">` +
+          `<button class="queued-act-btn is-send" type="button" data-q-action="send" data-qid="${esc(qid)}" title="立即发送" aria-label="立即发送"${busy ? ' disabled' : ''}>` +
+            `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4.5 10H15.5M15.5 10L11 5.5M15.5 10L11 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
+          `</button>` +
+          `<button class="queued-act-btn is-edit" type="button" data-q-action="edit" data-qid="${esc(qid)}" title="编辑" aria-label="编辑"${busy ? ' disabled' : ''}>` +
+            `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.6 3.9L16.1 6.4L7.2 15.3L4 16L4.7 12.8L13.6 3.9Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></svg>` +
+          `</button>` +
+          `<button class="queued-act-btn is-del" type="button" data-q-action="delete" data-qid="${esc(qid)}" title="删除" aria-label="删除"${busy ? ' disabled' : ''}>` +
+            `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4.5 6H15.5M7.5 6V4.5A1 1 0 0 1 8.5 3.5H11.5A1 1 0 0 1 12.5 4.5V6M6.2 6L6.8 15.2A1.3 1.3 0 0 0 8.1 16.4H11.9A1.3 1.3 0 0 0 13.2 15.2L13.8 6" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
+          `</button>` +
+        `</div>`
+      );
+
+      return `<div class="queued-item" data-qid="${esc(qid)}">` +
+        thumbHtml +
+        `<div class="queued-content"><div class="queued-text">${esc(displayText)}</div>${metaHtml}</div>` +
+        actionsHtml +
+      `</div>`;
+    }).join('');
+
+    bar.innerHTML =
+      `<button class="queued-head" type="button" data-q-action="toggle" aria-expanded="${S.queuedCollapsed ? 'false' : 'true'}">` +
+        `<span class="queued-head-left">` +
+          `<span class="queued-head-title">后续消息</span>` +
+          `<span class="queued-count-badge">${list.length}</span>` +
+          `<span class="queued-head-sub">Agent 完成后自动发送</span>` +
+        `</span>` +
+        `<svg class="queued-chev" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5.5 7.5L10 12L14.5 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
+      `</button>` +
+      `<div class="queued-list">${rowsHtml}</div>`;
+  }
+
+  async function handleQueuedBarAction(act, qid) {
+    const tid = S.threadId;
+    if (!tid || !S.thread) return;
+    if (act === 'toggle') {
+      S.queuedCollapsed = !S.queuedCollapsed;
+      renderQueuedBar(S.thread);
+      return;
+    }
+    const list = Array.isArray(S.thread.queuedMessages) ? S.thread.queuedMessages : [];
+    const item = list.find(x => x.id === qid);
+    if (!item) return;
+
+    if (act === 'preview-img') {
+      const imgs = Array.isArray(item.images) ? item.images : [];
+      if (imgs.length) {
+        handleOpenLightbox(imgs.map(im => ({ url: withBase(im.url), fullUrl: withBase(im.url), name: im.name, mime: im.mime })), 0);
+      }
+      return;
+    }
+    if (act === 'cancel-edit') {
+      S.queuedEditingId = '';
+      renderQueuedBar(S.thread);
+      return;
+    }
+    if (isReadonly() || S.queuedBusyIds.has(qid)) return;
+
+    if (act === 'send') {
+      S.queuedBusyIds.add(qid);
+      renderQueuedBar(S.thread);
+      try {
+        const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(qid)}/send`), {});
+        if (S.thread && S.threadId === tid && res && Array.isArray(res.items)) {
+          S.thread.queuedMessages = res.items;
+        }
+        S.autoStick = true;
+        setTimeout(() => { if (S.threadId === tid) fetchThreadHttp(tid, { silent: true }); }, 350);
+      } catch (err) {
+        showToast(err.message || '立即发送失败', 'error');
+      } finally {
+        S.queuedBusyIds.delete(qid);
+        if (S.threadId === tid) renderQueuedBar(S.thread);
+      }
+      return;
+    }
+
+    if (act === 'delete') {
+      S.queuedBusyIds.add(qid);
+      renderQueuedBar(S.thread);
+      try {
+        const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(qid)}/delete`), {});
+        if (S.thread && S.threadId === tid && res && Array.isArray(res.items)) {
+          S.thread.queuedMessages = res.items;
+        }
+      } catch (err) {
+        showToast(err.message || '删除后续消息失败', 'error');
+      } finally {
+        S.queuedBusyIds.delete(qid);
+        if (S.threadId === tid) renderQueuedBar(S.thread);
+      }
+      return;
+    }
+
+    if (act === 'edit') {
+      const inp = $('composer-input');
+      const composerHasDraft = Boolean((inp && inp.value.trim()) || S.attachments.length || S.btwRefs.length);
+      if (composerHasDraft) {
+        S.queuedEditingId = qid;
+        renderQueuedBar(S.thread);
+        const ta = document.querySelector(`[data-q-edit-input="${CSS.escape(qid)}"]`);
+        if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+        return;
+      }
+      S.queuedBusyIds.add(qid);
+      renderQueuedBar(S.thread);
+      try {
+        const restoredImgs = [];
+        for (const im of (item.images || [])) {
+          try {
+            const loaded = await fetchUrlAsDataUrl(im.url, im.mime);
+            if (loaded.dataUrl) restoredImgs.push({ name: im.name || 'image', mime: loaded.mime, dataUrl: loaded.dataUrl });
+          } catch { /* ignore */ }
+        }
+        const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(qid)}/delete`), {});
+        if (S.thread && S.threadId === tid && res && Array.isArray(res.items)) {
+          S.thread.queuedMessages = res.items;
+        }
+        if (inp) inp.value = item.text || '';
+        const restoredFiles = Array.isArray(item.files)
+          ? item.files.map(f => ({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            kind: 'file',
+            name: f.name || 'file',
+            mime: f.mime || 'application/octet-stream',
+            size: Number(f.size) || 0,
+            path: f.path || '',
+          }))
+          : [];
+        S.attachments = [...restoredImgs, ...restoredFiles];
+        S.btwRefs = Array.isArray(item.textBlocks) ? item.textBlocks.map(r => ({ ...r })) : [];
+        if (isMobileLayout() && S.mobileInputMode !== 'text') setMobileInputMode('text', { focus: false });
+        autoGrowInput();
+        renderAttachments();
+        renderBtwReferences();
+        syncComposerState();
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      } catch (err) {
+        showToast(err.message || '加载编辑内容失败', 'error');
+      } finally {
+        S.queuedBusyIds.delete(qid);
+        if (S.threadId === tid) renderQueuedBar(S.thread);
+      }
+      return;
+    }
+
+    if (act === 'save-edit') {
+      const ta = document.querySelector(`[data-q-edit-input="${CSS.escape(qid)}"]`);
+      const nextText = ta ? ta.value.trim() : '';
+      if (!nextText && !(item.images && item.images.length) && !(item.textBlocks && item.textBlocks.length)) {
+        showToast('消息内容不能为空', 'warn');
+        return;
+      }
+      S.queuedBusyIds.add(qid);
+      renderQueuedBar(S.thread);
+      try {
+        const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(qid)}/edit`), {
+          text: nextText,
+          slashCommand: nextText ? matchLeadingSlashCommand(nextText) : null,
+        });
+        S.queuedEditingId = '';
+        if (S.thread && S.threadId === tid && res && Array.isArray(res.items)) {
+          S.thread.queuedMessages = res.items;
+        }
+      } catch (err) {
+        showToast(err.message || '保存修改失败', 'error');
+      } finally {
+        S.queuedBusyIds.delete(qid);
+        if (S.threadId === tid) renderQueuedBar(S.thread);
+      }
+    }
+  }
+
   function autoGrowInput() {
     const inp = $('composer-input');
     const wrap = $('composer-wrap');
@@ -2560,8 +2803,8 @@
       btn.setAttribute('aria-label', '停止当前执行');
     } else {
       btn.disabled = S.sending || !hasDraft;
-      btn.title = isRunning ? '发送补充指令（插话）' : '发送（Enter）';
-      btn.setAttribute('aria-label', isRunning ? '发送补充指令' : '发送消息');
+      btn.title = isRunning ? '加入后续消息（Agent 完成后自动发送）' : '发送（Enter）';
+      btn.setAttribute('aria-label', isRunning ? '加入后续消息' : '发送消息');
     }
   }
 
@@ -2633,7 +2876,7 @@
     const ro = isReadonly();
     const projSig = S.projects.map(p => `${p.id}:${p.name || ''}`).join(',');
     const threadSig = S.threads.map(t =>
-      `${t.id}:${t.title || ''}:${t.running ? 1 : 0}:${t.updatedAt || ''}:${t.runningSubagentCount || 0}:${t.subagentCount || 0}:${t.backgroundTaskCount || 0}:${t.backgroundTaskKind || ''}:${t.projectId || ''}:${t.projectName || ''}`
+      `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.running ? 1 : 0}:${t.updatedAt || ''}:${t.runningSubagentCount || 0}:${t.subagentCount || 0}:${t.backgroundTaskCount || 0}:${t.backgroundTaskKind || ''}:${t.projectId || ''}:${t.projectName || ''}`
     ).join('|');
     const uiSig = `${S.threadId || ''}|${q}|${ro ? 1 : 0}|c:${Array.from(S.collapsedProjects).sort().join(',')}|e:${Array.from(S.expandedProjectGroups).sort().join(',')}`;
     const treeSig = `${uiSig}||${projSig}||${threadSig}`;
@@ -2646,25 +2889,33 @@
       return hay.includes(q);
     });
 
+    const pinnedItems = filtered.filter(t => Boolean(t.pinned));
+    const unpinnedFiltered = filtered.filter(t => !t.pinned);
+
     const groups = new Map();
-    for (const t of filtered) {
+    for (const t of unpinnedFiltered) {
       const info = resolveThreadProject(t);
       if (!groups.has(info.id)) groups.set(info.id, { id: info.id, name: info.name, items: [] });
       groups.get(info.id).items.push(t);
     }
 
     const ordered = [];
+    if (pinnedItems.length) {
+      ordered.push({ id: '__pinned__', name: '已置顶', isPinnedGroup: true, items: pinnedItems });
+    }
+    const projectGroups = [];
     for (const p of S.projects) {
-      if (groups.has(p.id)) ordered.push(groups.get(p.id));
+      if (groups.has(p.id)) projectGroups.push(groups.get(p.id));
     }
     for (const [gid, g] of groups.entries()) {
-      if (gid !== '__standalone__' && !S.projects.some(p => p.id === gid)) ordered.push(g);
+      if (gid !== '__standalone__' && !S.projects.some(p => p.id === gid)) projectGroups.push(g);
     }
-    ordered.sort((a, b) => {
+    projectGroups.sort((a, b) => {
       const ta = Math.max(...a.items.map(x => Date.parse(x.updatedAt) || 0));
       const tb = Math.max(...b.items.map(x => Date.parse(x.updatedAt) || 0));
       return tb - ta;
     });
+    ordered.push(...projectGroups);
     if (groups.has('__standalone__')) ordered.push(groups.get('__standalone__'));
 
     if (!ordered.length) {
@@ -2675,11 +2926,12 @@
     tree.innerHTML = ordered.map(g => {
       const items = [...g.items].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
       const isCollapsed = !q && S.collapsedProjects.has(g.id);
-      const showAll = Boolean(q) || S.expandedProjectGroups.has(g.id);
+      const showAll = Boolean(q) || g.isPinnedGroup || S.expandedProjectGroups.has(g.id);
       const visibleItems = showAll ? items : items.slice(0, 6);
-      const moreCount = items.length - 6;
+      const moreCount = g.isPinnedGroup ? 0 : (items.length - 6);
       const rowsHtml = isCollapsed ? '' : visibleItems.map(t => {
         const active = t.id === S.threadId;
+        const isPinned = Boolean(t.pinned);
         const runSubs = Number(t.runningSubagentCount) || 0;
         const totalSubs = Number(t.subagentCount) || 0;
         const bgCnt = Number(t.backgroundTaskCount) || 0;
@@ -2703,30 +2955,64 @@
         const tailHtml = (!t.running && bgCnt > 0)
           ? bgHtml
           : `${bgHtml}<span class="thread-item-meta">${esc(relTime(t.updatedAt))}</span>`;
-        return `<button class="thread-item${active ? ' is-active' : ''}${t.running ? ' is-running' : ''}${bgCnt > 0 ? ' has-bg-task' : ''}" type="button" data-thread-id="${esc(t.id)}" title="${esc(t.title || '新对话')}">` +
+        const pinBtnHtml = ro ? '' : (
+          `<button class="thread-pin-btn${isPinned ? ' is-pinned' : ''}" type="button" data-pin-thread="${esc(t.id)}" data-pin-next="${isPinned ? '0' : '1'}" title="${isPinned ? '取消置顶' : '置顶会话'}" aria-label="${isPinned ? '取消置顶' : '置顶会话'}">` +
+            `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.8 2.4L13.6 6.2L12.3 7.5L11.2 6.8L8.8 9.2L9.4 11L8.2 12.2L5.8 9.8L2.8 12.8L2.2 13.4L2.8 12.8L5.2 9.2L2.8 6.8L4 5.6L5.8 6.2L8.2 3.8L7.5 2.7L8.8 1.4L9.8 2.4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"${isPinned ? ' fill="currentColor"' : ''}/></svg>` +
+          `</button>`
+        );
+        return `<div class="thread-item-wrap${active ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}">` +
+          `<button class="thread-item${active ? ' is-active' : ''}${t.running ? ' is-running' : ''}${bgCnt > 0 ? ' has-bg-task' : ''}" type="button" data-thread-id="${esc(t.id)}" title="${esc(t.title || '新对话')}">` +
           (t.running ? `<span class="thread-item-dot" aria-hidden="true"></span>` : '') +
           `<span class="thread-item-title">${esc(t.title || '新对话')}</span>` +
           subBadge +
           tailHtml +
-          `</button>`;
+          `</button>` +
+          pinBtnHtml +
+          `</div>`;
       }).join('') + (moreCount > 0 && !q ? `<button class="proj-more-btn" type="button" data-more-group="${esc(g.id)}">${showAll ? '收起' : `展开全部 (${items.length})`}</button>` : '');
 
-      return `<section class="proj-group${isCollapsed ? ' is-collapsed' : ''}" data-project-group="${esc(g.id)}">` +
+      const addBtnHtml = (isReadonly() || g.isPinnedGroup)
+        ? ''
+        : `<button class="proj-add-btn" type="button" data-new-project="${esc(g.id)}" title="在此项目新建会话" aria-label="在 ${esc(g.name)} 新建会话">` +
+          `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>` +
+          `</button>`;
+
+      return `<section class="proj-group${g.isPinnedGroup ? ' is-pinned-group' : ''}${isCollapsed ? ' is-collapsed' : ''}" data-project-group="${esc(g.id)}">` +
         `<div class="proj-group-row">` +
         `<button class="proj-group-header" type="button" data-toggle-group="${esc(g.id)}" aria-expanded="${String(!isCollapsed)}">` +
         `<svg class="proj-group-caret" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 4.5L10 8L6 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
         `<span class="proj-group-name">${esc(g.name)}</span>` +
         `<span class="proj-group-count">${items.length}</span>` +
         `</button>` +
-        (isReadonly()
-          ? ''
-          : `<button class="proj-add-btn" type="button" data-new-project="${esc(g.id)}" title="在此项目新建会话" aria-label="在 ${esc(g.name)} 新建会话">` +
-            `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>` +
-            `</button>`) +
+        addBtnHtml +
         `</div>` +
         `<div class="proj-group-list">${rowsHtml}</div>` +
         `</section>`;
     }).join('');
+  }
+
+  async function toggleThreadPin(tid, wantPinned) {
+    if (!tid || isReadonly()) return;
+    const item = S.threads.find(t => t.id === tid);
+    const prevPinned = item ? Boolean(item.pinned) : false;
+    if (item) {
+      item.pinned = Boolean(wantPinned);
+      renderProjectTree();
+    }
+    try {
+      const res = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/pin`), { pinned: Boolean(wantPinned) });
+      const actual = res && typeof res.pinned === 'boolean' ? res.pinned : Boolean(wantPinned);
+      if (item) item.pinned = actual;
+      if (S.thread && S.thread.id === tid) S.thread.pinned = actual;
+      renderProjectTree();
+      showToast(actual ? '已置顶会话（与桌面端同步）' : '已取消置顶', 'ok');
+    } catch (err) {
+      if (item) {
+        item.pinned = prevPinned;
+        renderProjectTree();
+      }
+      showToast(err.message || '置顶操作失败', 'error');
+    }
   }
   function saveCurrentDraft() {
     if (!S.threadId) return;
@@ -2915,6 +3201,7 @@
     updateHeaderCrumbs(S.thread);
     updateSwarmTopbar(S.thread);
     renderBtwBar(S.thread);
+    renderQueuedBar(S.thread);
     updateBgTasksBar(S.thread);
     updateLiveStatusBar(S.thread);
     syncComposerState();
@@ -2982,6 +3269,7 @@
         renderHistoryBar(null);
         setVisible($('interaction-dock'), false);
         renderBtwBar(null);
+        renderQueuedBar(null);
         S.bgTasksExpanded = false;
         updateBgTasksBar(null);
         updateLiveStatusBar(null);
@@ -3047,6 +3335,7 @@
     updateHeaderCrumbs(thread);
     updateSwarmTopbar(thread);
     renderBtwBar(thread);
+    renderQueuedBar(thread);
     updateBgTasksBar(thread);
     updateLiveStatusBar(thread);
     updatePowertoolsUi(thread);
@@ -4128,25 +4417,107 @@
     });
   }
 
+  function isImageAttachmentFile(f) {
+    if (!f) return false;
+    const mime = String(f.type || '').toLowerCase();
+    if (/^image\//.test(mime) && !/svg\+xml/.test(mime)) return true;
+    if (!mime || mime === 'application/octet-stream') {
+      return /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(String(f.name || ''));
+    }
+    return false;
+  }
+
+  function formatAttSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function fileExtBadge(name) {
+    const clean = String(name || '');
+    if (/\.tar\.gz$/i.test(clean)) return 'TGZ';
+    const m = /\.([a-z0-9]{1,5})$/i.exec(clean);
+    return m ? m[1].toUpperCase().slice(0, 4) : 'FILE';
+  }
+
+  async function uploadBinaryAttachment(file) {
+    const url = withBase(`/api/v2/uploads?name=${encodeURIComponent(file.name || 'attachment.bin')}&mime=${encodeURIComponent(file.type || 'application/octet-stream')}`);
+    const headers = {
+      Accept: 'application/json',
+      'Content-Type': file.type || 'application/octet-stream',
+    };
+    const tk = getToken();
+    if (tk) headers.Authorization = `Bearer ${tk}`;
+    if (S.csrfToken) headers['X-CSRF-Token'] = S.csrfToken;
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: file,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data || !data.file || !data.file.path) {
+      throw new Error((data && data.message) || `上传失败 (HTTP ${resp.status})`);
+    }
+    return data.file;
+  }
+
   async function addAttachmentFiles(fileList) {
     if (isReadonly()) return;
-    const files = Array.from(fileList || []).filter(f => f && /^image\//i.test(f.type || ''));
+    const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
-    const room = MAX_IMAGES - S.attachments.length;
+    const room = MAX_ATTACHMENTS - S.attachments.length;
     if (room <= 0) {
-      showToast(`最多只能附加 ${MAX_IMAGES} 张图片`, 'warn');
+      showToast(`最多只能附加 ${MAX_ATTACHMENTS} 个附件`, 'warn');
       return;
     }
     const picked = files.slice(0, room);
-    if (files.length > room) showToast(`已达到上限，最多添加 ${MAX_IMAGES} 张图片`, 'warn');
+    if (files.length > room) showToast(`已达到上限，最多添加 ${MAX_ATTACHMENTS} 个附件`, 'warn');
     for (const f of picked) {
-      try {
-        const item = await compressImageFile(f);
-        if (S.attachments.length < MAX_IMAGES) {
-          S.attachments.push(Object.assign({ id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }, item));
+      if (isImageAttachmentFile(f)) {
+        const curImgCnt = S.attachments.filter(a => a.kind !== 'file').length;
+        if (curImgCnt >= MAX_IMAGES) {
+          showToast(`最多只能附加 ${MAX_IMAGES} 张图片`, 'warn');
+          continue;
         }
-      } catch (err) {
-        showToast(err.message || '图片处理失败', 'error');
+        try {
+          const item = await compressImageFile(f);
+          if (S.attachments.length < MAX_ATTACHMENTS) {
+            S.attachments.push(Object.assign({ id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, kind: 'image' }, item));
+          }
+        } catch (err) {
+          showToast(err.message || '图片处理失败', 'error');
+        }
+      } else {
+        if (f.size > MAX_UPLOAD_FILE_BYTES) {
+          showToast(`文件「${f.name}」超过 50 MB 上限`, 'warn');
+          continue;
+        }
+        const entry = {
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'file',
+          name: f.name || 'attachment.bin',
+          mime: f.type || 'application/octet-stream',
+          size: f.size || 0,
+          path: '',
+          uploading: true,
+        };
+        S.attachments.push(entry);
+        renderAttachments();
+        syncComposerState();
+        try {
+          const saved = await uploadBinaryAttachment(f);
+          entry.name = saved.name || entry.name;
+          entry.mime = saved.mime || entry.mime;
+          entry.size = saved.size || entry.size;
+          entry.path = saved.path;
+          entry.uploading = false;
+        } catch (err) {
+          const idx = S.attachments.indexOf(entry);
+          if (idx >= 0) S.attachments.splice(idx, 1);
+          showToast(err.message || `上传「${f.name}」失败`, 'error');
+        }
       }
     }
     saveCurrentDraft();
@@ -4166,12 +4537,21 @@
       return;
     }
     setVisible(wrap, true);
-    wrap.innerHTML = S.attachments.map((att, idx) =>
-      `<div class="composer-att-thumb" data-att-idx="${idx}">` +
-      `<img src="${esc(att.dataUrl)}" alt="${esc(att.name)}" title="${esc(att.name)}">` +
-      `<button class="composer-att-remove" type="button" data-remove-att="${idx}" aria-label="移除图片" title="移除">×</button>` +
-      `</div>`
-    ).join('');
+    wrap.innerHTML = S.attachments.map((att, idx) => {
+      if (att.kind === 'file') {
+        const ext = fileExtBadge(att.name);
+        const sub = att.uploading ? '上传中…' : formatAttSize(att.size);
+        return `<div class="composer-att-file${att.uploading ? ' is-uploading' : ''}" data-att-file-idx="${idx}" title="${esc(att.name)}">` +
+          `<span class="composer-att-ext">${esc(ext)}</span>` +
+          `<span class="composer-att-fmeta"><span class="composer-att-fname">${esc(att.name)}</span><span class="composer-att-fsize">${esc(sub)}</span></span>` +
+          `<button class="composer-att-remove" type="button" data-remove-att="${idx}" aria-label="移除文件" title="移除">×</button>` +
+          `</div>`;
+      }
+      return `<div class="composer-att-thumb" data-att-idx="${idx}">` +
+        `<img src="${esc(att.dataUrl)}" alt="${esc(att.name)}" title="${esc(att.name)}">` +
+        `<button class="composer-att-remove" type="button" data-remove-att="${idx}" aria-label="移除图片" title="移除">×</button>` +
+        `</div>`;
+    }).join('');
   }
 
   const MAX_BTW_REFS = 10;
@@ -4685,7 +5065,12 @@
     const inp = $('composer-input');
     const rawText = inp ? inp.value : '';
     const trimmed = rawText.trim();
-    const images = S.attachments.map(a => ({ name: a.name, mime: a.mime, dataUrl: a.dataUrl }));
+    if (S.attachments.some(a => a && a.uploading)) {
+      showToast('附件正在上传中，请稍候', 'warn');
+      return;
+    }
+    const images = S.attachments.filter(a => a && a.kind !== 'file' && a.dataUrl).map(a => ({ name: a.name, mime: a.mime, dataUrl: a.dataUrl }));
+    const uploadedFiles = S.attachments.filter(a => a && a.kind === 'file' && a.path).map(a => ({ name: a.name, mime: a.mime, size: a.size, path: a.path }));
     const textBlocks = S.btwRefs.map(r => ({
       sideQuestionId: r.sideQuestionId,
       title: r.title,
@@ -4693,17 +5078,19 @@
       content: r.content,
     }));
     if (S.sending) return;
-    if (!trimmed && !images.length && !textBlocks.length) {
+    if (!trimmed && !images.length && !uploadedFiles.length && !textBlocks.length) {
       if (S.thread && S.thread.running) return interruptThread();
       return;
     }
-    const sendText = textBlocks.length > 0 ? trimmed : (trimmed || '请查看附带图片');
+    const sendText = textBlocks.length > 0
+      ? trimmed
+      : (trimmed || (uploadedFiles.length ? '请查看附带的文件' : '请查看附带图片'));
     const slashCommand = sendText ? matchLeadingSlashCommand(sendText) : null;
     S.sending = true;
     syncComposerState();
     try {
       if (!S.threadId) {
-        const needFollowupSend = images.length > 0 || textBlocks.length > 0;
+        const needFollowupSend = images.length > 0 || uploadedFiles.length > 0 || textBlocks.length > 0;
         const createBody = {
           text: needFollowupSend ? undefined : sendText,
           model: S.settings.model,
@@ -4721,6 +5108,7 @@
             effort: S.settings.effort,
             permissionMode: S.settings.permissionMode,
             images,
+            files: uploadedFiles,
           };
           if (textBlocks.length) sendBody.textBlocks = textBlocks;
           if (slashCommand) sendBody.slashCommand = slashCommand;
@@ -4742,10 +5130,21 @@
           effort: S.settings.effort,
           permissionMode: S.settings.permissionMode,
           images,
+          files: uploadedFiles,
         };
         if (textBlocks.length) sendBody.textBlocks = textBlocks;
         if (slashCommand) sendBody.slashCommand = slashCommand;
-        await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/send`), sendBody);
+        const shouldQueue = Boolean(S.thread && S.thread.running);
+        if (shouldQueue) {
+          const qRes = await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/queue`), sendBody);
+          if (S.thread && S.threadId === tid && qRes && Array.isArray(qRes.items)) {
+            S.thread.queuedMessages = qRes.items;
+            S.queuedCollapsed = false;
+            renderQueuedBar(S.thread);
+          }
+        } else {
+          await apiFetch(withBase(`/api/v2/threads/${encodeURIComponent(tid)}/send`), sendBody);
+        }
         if (inp) inp.value = '';
         S.attachments = [];
         S.btwRefs = [];
@@ -4754,7 +5153,9 @@
         autoGrowInput();
         renderBtwReferences();
         renderAttachments();
-        setTimeout(() => { if (S.threadId === tid) fetchThreadHttp(tid, { silent: true }); }, 350);
+        if (!shouldQueue) {
+          setTimeout(() => { if (S.threadId === tid) fetchThreadHttp(tid, { silent: true }); }, 350);
+        }
       }
     } catch (err) {
       showToast(err.message || '发送失败', 'error');
@@ -7100,6 +7501,12 @@
     const tree = $('project-tree');
     if (tree) {
       tree.addEventListener('click', ev => {
+        const pinBtn = ev.target.closest('[data-pin-thread]');
+        if (pinBtn) {
+          ev.stopPropagation();
+          toggleThreadPin(pinBtn.dataset.pinThread, pinBtn.dataset.pinNext === '1');
+          return;
+        }
         const addBtn = ev.target.closest('[data-new-project]');
         if (addBtn) {
           ev.stopPropagation();
@@ -7486,7 +7893,12 @@
         const thumb = ev.target.closest('[data-att-idx]');
         if (thumb) {
           const idx = Number(thumb.dataset.attIdx) || 0;
-          handleOpenLightbox(S.attachments.map(a => ({ url: a.dataUrl, fullUrl: a.dataUrl, name: a.name, mime: a.mime })), idx);
+          const imgList = S.attachments.filter(a => a && a.kind !== 'file' && a.dataUrl);
+          const target = S.attachments[idx];
+          const imgIdx = Math.max(0, imgList.indexOf(target));
+          if (imgList.length) {
+            handleOpenLightbox(imgList.map(a => ({ url: a.dataUrl, fullUrl: a.dataUrl, name: a.name, mime: a.mime })), imgIdx);
+          }
         }
       });
     }
@@ -7496,6 +7908,14 @@
     if ($('btn-voice')) $('btn-voice').addEventListener('click', toggleVoiceRecording);
     if ($('btn-voice-cancel')) $('btn-voice-cancel').addEventListener('click', () => cancelVoiceRecording());
     if ($('btn-send')) $('btn-send').addEventListener('click', sendMessage);
+    const queuedBar = $('queued-bar');
+    if (queuedBar) {
+      queuedBar.addEventListener('click', ev => {
+        const btn = ev.target.closest('[data-q-action]');
+        if (!btn) return;
+        handleQueuedBarAction(btn.dataset.qAction, btn.dataset.qid || '');
+      });
+    }
 
     const mobToggle = $('btn-mobile-input-toggle');
     if (mobToggle) {

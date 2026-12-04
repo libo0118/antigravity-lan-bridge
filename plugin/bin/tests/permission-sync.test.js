@@ -9,6 +9,7 @@ const path = require('node:path');
 const {
   readHostDefaultPermissionMode,
   syncConversationPermissionPreset,
+  setConversationPinned,
 } = require('../agy-bridge');
 const { createTimelineV2 } = require('../timeline-v2');
 
@@ -166,4 +167,29 @@ test('syncConversationPermissionPreset 调用 UpdateConversationAnnotations 写�
     annotations: { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' },
     mergeAnnotations: true,
   });
+});
+
+test('setConversationPinned 与 listThreadsV2 支持官方 annotations.pinned 双向读写', async () => {
+  const convCalls = [];
+  const resPin = await setConversationPinned({
+    _convRpc: async (method, body) => {
+      convCalls.push({ method, body });
+      return { id: body.conversationId, annotations: { pinned: body.annotations.pinned } };
+    },
+  }, 'cid-pin-1', true);
+  assert.equal(resPin.pinned, true);
+  assert.equal(convCalls[0].method, 'UpdateConversation');
+  assert.deepEqual(convCalls[0].body, { conversationId: 'cid-pin-1', annotations: { pinned: true } });
+
+  const engine = makeEngine({
+    sessionIndex: async () => [
+      { id: 'cid-pin-1', title: '置顶会话', pinned: true, updatedAt: '2026-12-04T09:00:00Z' },
+      { id: 'cid-norm-2', title: '普通会话', pinned: false, updatedAt: '2026-12-04T09:05:00Z' },
+    ],
+  });
+  const listed = await engine.listThreadsV2({});
+  const t1 = listed.threads.find(t => t.id === 'cid-pin-1');
+  const t2 = listed.threads.find(t => t.id === 'cid-norm-2');
+  assert.equal(t1.pinned, true);
+  assert.equal(t2.pinned, false);
 });

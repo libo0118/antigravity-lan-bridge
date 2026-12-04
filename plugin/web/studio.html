@@ -244,6 +244,7 @@
           <div id="bg-tasks-bar" class="bg-tasks-bar" hidden></div>
           <div id="live-status-bar" class="live-status-bar" hidden></div>
           <div id="interaction-dock" class="interaction-dock" hidden></div>
+          <div id="queued-bar" class="queued-bar" hidden></div>
 
           <div id="composer-wrap" class="composer-wrap" data-mobile-mode="text" data-mobile-right="more" data-voice-state="idle" data-mobile-has-text="0" data-mobile-multiline="0">
             <div id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令" hidden></div>
@@ -278,12 +279,12 @@
               <textarea id="composer-input" class="composer-input" rows="1" placeholder="向反重力发送指令…" aria-label="输入消息" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
               <div class="composer-toolbar">
                 <div class="composer-tools-left">
-                  <button id="btn-attach" class="composer-tool-btn" type="button" title="添加图片附件">
+                  <button id="btn-attach" class="composer-tool-btn" type="button" title="添加图片或文件附件">
                     <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                       <path d="M13.8 6.8L8.2 12.4A1.9 1.9 0 0 0 10.9 15.1L16.5 9.5A3.6 3.6 0 0 0 11.4 4.4L5.6 10.2A5.3 5.3 0 0 0 13.1 17.7L17.4 13.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
                     </svg>
                   </button>
-                  <input id="file-input" type="file" accept="image/*" multiple hidden>
+                  <input id="file-input" class="sr-file-input" type="file" multiple>
 
                   <button id="btn-slash" class="composer-tool-btn composer-slash-btn" type="button" title="插入斜杠命令 (/)" aria-label="插入斜杠命令" aria-haspopup="listbox" aria-expanded="false" aria-controls="slash-menu">
                     <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -354,8 +355,8 @@
                       <path d="M5.5 17L10.2 12.3L13.2 15.1L15.6 12.7L18.5 16.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                     </svg>
                   </span>
-                  <span class="mobile-more-tile-title">图片附件</span>
-                  <span class="mobile-more-tile-sub">拍照或相册上传</span>
+                  <span class="mobile-more-tile-title">文件与图片</span>
+                  <span class="mobile-more-tile-sub">相册、压缩包或文档</span>
                 </button>
                 <button class="mobile-more-tile" type="button" data-mobile-action="slash">
                   <span class="mobile-more-tile-ico" aria-hidden="true">

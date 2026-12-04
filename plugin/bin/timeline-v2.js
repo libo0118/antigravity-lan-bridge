@@ -2090,6 +2090,7 @@ function createTimelineV2(deps) {
     const outThread = {
       id: cascadeId,
       title,
+      pinned: Boolean(self && self.pinned),
       cwd,
       projectId: pm.projectId,
       projectName: pm.projectName,
@@ -2324,6 +2325,7 @@ function createTimelineV2(deps) {
       return {
         id: t.id,
         title: t.title,
+        pinned: Boolean(t.pinned),
         cwd: t.cwd || '',
         projectId: pm.projectId,
         projectName: pm.projectName,

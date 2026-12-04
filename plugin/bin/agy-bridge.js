@@ -25,6 +25,7 @@ const swarmBoard = require('./swarm-board');
 const sec = require('./security.js');
 const { createPowertoolsBridge } = require('./powertools-bridge.js');
 const { createAgyUpdater } = require('./agy-updater.js');
+const { createQueuedMessageStore } = require('./queued-messages.js');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
@@ -783,6 +784,7 @@ async function maybeSwitchToNewerHub(cfg) {
   LS = {
     ok: true,
     httpsPort: hub.port,
+    httpPort: hub.httpPort || 0,
     csrfToken: hub.csrfToken || '',
     version: hub.version || '',
     pid: hub.pid || 0,
@@ -839,6 +841,7 @@ async function getLS(cfg) {
   LS = {
     ok: true,
     httpsPort: found.port || found.httpsPort,
+    httpPort: found.httpPort || 0,
     csrfToken: found.csrfToken || '',
     version: found.version || '',
     pid: found.pid || 0,
@@ -907,6 +910,77 @@ async function lsRpc(cfg, method, body) {
     if (!ls.ok) throw new Error(ls.error);
     return lsRpcOnce(ls, method, body);
   }
+}
+
+function conversationServiceRpcOnce(ls, method, body) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body || {});
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: ls.httpPort,
+        path: `/product.v1.ConversationService/${method}`,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+          'connect-protocol-version': '1',
+          'x-antigravity-csrf-token': ls.csrfToken || '',
+        },
+        timeout: 15000,
+      },
+      res => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', d => (buf += d));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            const err = new Error(`ConversationService.${method} → HTTP ${res.statusCode}: ${buf.slice(0, 200)}`);
+            err.httpStatus = res.statusCode;
+            return reject(err);
+          }
+          try { resolve(JSON.parse(buf || '{}')); } catch (e) { reject(e); }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      const err = new Error(`ConversationService.${method} timeout`);
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+    });
+    req.end(payload);
+  });
+}
+
+async function setConversationPinned(cfg, cascadeId, pinned) {
+  if (!cascadeId) throw new Error('缺少会话 ID');
+  const flag = Boolean(pinned);
+  if (cfg && typeof cfg._convRpc === 'function') {
+    const out = await cfg._convRpc('UpdateConversation', { conversationId: cascadeId, annotations: { pinned: flag } });
+    invalidateTrajCache();
+    return { ok: true, id: cascadeId, pinned: Boolean(out && out.annotations ? out.annotations.pinned : flag) };
+  }
+  const ls = await getLS(cfg);
+  if (ls && ls.ok && ls.httpPort) {
+    try {
+      const out = await conversationServiceRpcOnce(ls, 'UpdateConversation', {
+        conversationId: cascadeId,
+        annotations: { pinned: flag },
+      });
+      invalidateTrajCache();
+      return { ok: true, id: cascadeId, pinned: Boolean(out && out.annotations ? out.annotations.pinned : flag) };
+    } catch (e) {
+      log(`ConversationService.UpdateConversation 失败，回退 UpdateConversationAnnotations：${e.message}`);
+    }
+  }
+  await lsRpc(cfg, 'UpdateConversationAnnotations', {
+    cascadeId,
+    annotations: { pinned: flag },
+    mergeAnnotations: true,
+  });
+  invalidateTrajCache();
+  return { ok: true, id: cascadeId, pinned: flag };
 }
 
 // ─────────────────────────────── Codey 契约映射 ───────────────────────────────
@@ -1129,6 +1203,7 @@ async function sessionIndex(cfg) {
       const ws = (s.workspaces && s.workspaces[0] && s.workspaces[0].workspaceFolderAbsoluteUri) || '';
       const title = (s.annotations && s.annotations.title) || s.summary || '';
       const permissionPreset = (s.annotations && s.annotations.permissionPreset) || '';
+      const pinned = Boolean(s.annotations && s.annotations.pinned);
       let cwd = ws.replace(/^file:\/\//, '').replace(/^\/([a-zA-Z]:)/, '$1');
       if (!cwd && md.projectId && md.projectId !== 'outside-of-project') cwd = projectFolder(md.projectId);
       const fresh = {
@@ -1140,6 +1215,7 @@ async function sessionIndex(cfg) {
         trajectoryType,
         title: shortTitle(title || ''),
         permissionPreset,
+        pinned,
         cwd,
         projectId: md.projectId || '',
         createdAt: s.createdTime || md.createdAt || null,
@@ -1157,6 +1233,7 @@ async function sessionIndex(cfg) {
           trajectoryType: fresh.trajectoryType || old.trajectoryType || '',
           title: (fresh.title && fresh.title.length > 1) ? fresh.title : old.title,
           permissionPreset: fresh.permissionPreset || old.permissionPreset || '',
+          pinned: fresh.pinned,
           cwd: old.cwd || fresh.cwd,
           projectId: old.projectId || fresh.projectId,
           updatedAt: String(fresh.updatedAt || '') > String(old.updatedAt || '') ? fresh.updatedAt : old.updatedAt,
@@ -2143,6 +2220,111 @@ function uploadsDir() {
   return d;
 }
 
+const MAX_UPLOAD_FILE_BYTES = Math.max(5, Number(process.env.AGY_MAX_UPLOAD_MB) || 50) * 1024 * 1024;
+
+function sanitizeUploadFilename(rawName) {
+  const base = path.basename(String(rawName || 'file.bin').replace(/\\/g, '/'))
+    .replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  const clean = base || 'file.bin';
+  if (clean.length <= 100) return clean;
+  const ext = path.extname(clean).slice(0, 20);
+  const stem = clean.slice(0, Math.max(1, 100 - ext.length));
+  return `${stem}${ext}`;
+}
+
+function formatUploadSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function normalizeUploadedFiles(rawFiles) {
+  if (!Array.isArray(rawFiles) || !rawFiles.length) return [];
+  const root = path.resolve(uploadsDir());
+  const out = [];
+  for (const f of rawFiles) {
+    if (out.length >= 8) break;
+    if (!f || typeof f !== 'object') continue;
+    const rawPath = String(f.path || '').trim();
+    if (!rawPath) continue;
+    const abs = path.resolve(rawPath);
+    if (abs !== root && !abs.startsWith(root + path.sep)) continue;
+    let st;
+    try { st = fs.statSync(abs); } catch { continue; }
+    if (!st.isFile()) continue;
+    out.push({
+      name: sanitizeUploadFilename(f.name || path.basename(abs)),
+      mime: String(f.mime || 'application/octet-stream').slice(0, 120),
+      size: st.size,
+      path: abs,
+    });
+  }
+  return out;
+}
+
+function saveBinaryUploadStream(req, rawName, rawMime) {
+  return new Promise((resolve, reject) => {
+    const dir = uploadsDir();
+    const safeName = sanitizeUploadFilename(rawName);
+    const mime = String(rawMime || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+    const tmp = path.join(dir, `.upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+    const hash = crypto.createHash('sha256');
+    const ws = fs.createWriteStream(tmp);
+    let size = 0;
+    let settled = false;
+
+    const cleanupTmp = () => {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    };
+    const failWith = (msg, statusCode = 400) => {
+      if (settled) return;
+      settled = true;
+      try { ws.destroy(); } catch { /* ignore */ }
+      cleanupTmp();
+      const err = new Error(msg);
+      err.statusCode = statusCode;
+      reject(err);
+    };
+
+    req.on('data', chunk => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > MAX_UPLOAD_FILE_BYTES) {
+        req.resume();
+        return failWith(`文件超过上限（最大 ${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))} MB）`, 413);
+      }
+      hash.update(chunk);
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once('drain', () => { if (!settled) req.resume(); });
+      }
+    });
+    req.on('aborted', () => failWith('上传已取消', 499));
+    req.on('error', err => failWith(err.message || '读取上传流失败', 400));
+    ws.on('error', err => failWith(`保存上传文件失败：${err.message}`, 500));
+    req.on('end', () => {
+      if (settled) return;
+      ws.end(() => {
+        if (settled) return;
+        if (size === 0) return failWith('上传文件为空', 400);
+        const digest = hash.digest('hex').slice(0, 12);
+        const finalName = `${Date.now()}-${digest}-${safeName}`;
+        const abs = path.join(dir, finalName);
+        try {
+          fs.renameSync(tmp, abs);
+          settled = true;
+          resolve({ name: safeName, mime, size, path: abs });
+        } catch (e) {
+          failWith(`保存上传文件失败：${e.message}`, 500);
+        }
+      });
+    });
+  });
+}
+
 function saveUploadedImages(images) {
   const list = Array.isArray(images) ? images : [];
   const media = [];
@@ -2272,8 +2454,9 @@ function buildTextBlocksPlainFallback(textBlocks, finalText) {
 async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
   const clean = String(text == null ? '' : text).trim();
   const { media, savedPaths } = saveUploadedImages(opts.images);
+  const uploadedFiles = normalizeUploadedFiles(opts.files);
   const textBlocks = normalizeTextBlocks(opts.textBlocks);
-  if (!clean && !media.length && !textBlocks.length) throw new Error('消息内容为空');
+  if (!clean && !media.length && !uploadedFiles.length && !textBlocks.length) throw new Error('消息内容为空');
   const prefs = prefsOf(cascadeId);
   try { await modelTable(cfg); } catch { /* 语言服务暂时不可用时退回静态表 */ }
   const want = normalizeWant(opts.model || opts.base || prefs.model, opts.effort || prefs.effort);
@@ -2297,7 +2480,11 @@ async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
   if (!pc.planModel) pc.planModel = await resolveModel(cfg, pc.modelName).then(r => r.planModel).catch(() => PLAN_MODEL_FALLBACK);
   if (mode) applyPermission(conf, mode);
   learnPlanModel(pc.modelName, pc.planModel);
-  const finalText = clean || (media.length ? '请查看附带的图片' : '');
+  const baseText = clean || (uploadedFiles.length ? '请查看附带的文件' : (media.length ? '请查看附带的图片' : ''));
+  const fileSuffix = uploadedFiles.length
+    ? `\n\n[用户上传附件，已保存到本机]\n${uploadedFiles.map(f => `- ${f.name} (${formatUploadSize(f.size)}): ${f.path}`).join('\n')}`
+    : '';
+  const finalText = baseText + fileSuffix;
   const slashBuilt = (clean || (opts.slashCommand && typeof opts.slashCommand === 'object'))
     ? await buildSlashItemsForSend(cfg, cascadeId, clean, finalText, opts.slashCommand)
     : { items: finalText ? [{ text: finalText }] : [], isStructured: false, matchedName: null };
@@ -2340,6 +2527,7 @@ async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
     planModel: pc.planModel,
     permissionMode: mode || null,
     uploadedImages: savedPaths.length,
+    uploadedFiles: uploadedFiles.length,
     slashCommand: slashBuilt.matchedName || null,
     textBlockCount: textBlocks.length,
   };
@@ -3564,6 +3752,15 @@ function getAgyUpdater(cfg) {
   return AGY_UPDATER;
 }
 
+let QUEUED_STORE = null;
+function getQueuedStore() {
+  if (!QUEUED_STORE) {
+    QUEUED_STORE = createQueuedMessageStore({ dataDir: DATA, log });
+    QUEUED_STORE.load();
+  }
+  return QUEUED_STORE;
+}
+
 let V2_ENGINE = null;
 function v2Engine() {
   if (!V2_ENGINE) {
@@ -4287,10 +4484,23 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     try {
       const thread = await v2Engine().getThreadV2(cfg, id, { beforeStep, fromStep, tailSteps, compact });
       await attachPowertools(thread, id);
+      if (thread) thread.queuedMessages = getQueuedStore().listPublic(id);
       return send(res, 200, { status: 'ok', thread }, {}, { etag: true });
     } catch (e) {
       if (e.code === 'GONE') return send(res, 410, { status: 'gone', code: 'gone', message: e.message });
       throw e;
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/uploads') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
+    const rawName = url.searchParams.get('name') || req.headers['x-file-name'] || 'attachment.bin';
+    const rawMime = url.searchParams.get('mime') || req.headers['content-type'] || 'application/octet-stream';
+    try {
+      const saved = await saveBinaryUploadStream(req, rawName, rawMime);
+      return send(res, 200, { status: 'ok', file: saved });
+    } catch (e) {
+      return fail(res, e.statusCode || 400, e.message || '上传失败');
     }
   }
   if (req.method === 'POST' && route === '/api/v2/files/resolve') {
@@ -4298,7 +4508,89 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     try { body = await readBody(req); } catch { return fail(res, 400, '请求体不是 JSON'); }
     return send(res, 200, await resolveFilesBatchV2(cfg, body));
   }
-  const mAct = /^\/api\/v2\/threads\/([^/]+)\/(send|respond|interrupt|settings)$/.exec(route);
+  const mQImg = /^\/api\/v2\/threads\/([^/]+)\/queue\/([^/]+)\/image\/(\d+)$/.exec(route);
+  if (req.method === 'GET' && mQImg) {
+    const tid = decodeURIComponent(mQImg[1]);
+    const qid = decodeURIComponent(mQImg[2]);
+    const idx = Number(mQImg[3]);
+    const img = getQueuedStore().getImageFile(tid, qid, idx);
+    if (!img) return fail(res, 404, '图片不存在');
+    return send(res, 200, img.buf, {
+      'content-type': img.mime || 'image/jpeg',
+      'cache-control': 'private, max-age=3600',
+    });
+  }
+  const mQList = /^\/api\/v2\/threads\/([^/]+)\/queue$/.exec(route);
+  if (mQList && req.method === 'GET') {
+    const tid = decodeURIComponent(mQList[1]);
+    return send(res, 200, { status: 'ok', items: getQueuedStore().listPublic(tid) });
+  }
+  if (mQList && req.method === 'POST') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止排队发送消息');
+    const tid = decodeURIComponent(mQList[1]);
+    let body = {};
+    try { body = await readBody(req, 16 << 20); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      const resQ = getQueuedStore().enqueue(tid, {
+        text: body.text ?? body.message ?? body.prompt ?? '',
+        images: Array.isArray(body.images) ? body.images : [],
+        files: normalizeUploadedFiles(Array.isArray(body.files) ? body.files : []),
+        textBlocks: normalizeTextBlocks(Array.isArray(body.textBlocks) ? body.textBlocks : []),
+        slashCommand: body.slashCommand && typeof body.slashCommand === 'object' ? body.slashCommand : null,
+        model: body.model,
+        effort: body.effort,
+        permissionMode: body.permissionMode,
+      });
+      return send(res, 200, { status: 'ok', ...resQ });
+    } catch (e) {
+      return fail(res, 400, e.message || '加入后续消息失败');
+    }
+  }
+  const mQItem = /^\/api\/v2\/threads\/([^/]+)\/queue\/([^/]+)(?:\/(send|edit|delete))?$/.exec(route);
+  if (mQItem && (req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE')) {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止操作后续消息');
+    const tid = decodeURIComponent(mQItem[1]);
+    const qid = decodeURIComponent(mQItem[2]);
+    const sub = mQItem[3] || '';
+    const store = getQueuedStore();
+    if (req.method === 'DELETE' || sub === 'delete') {
+      const removed = store.remove(tid, qid);
+      if (!removed) return fail(res, 404, '后续消息不存在或已发送');
+      return send(res, 200, { status: 'ok', ...removed });
+    }
+    if (sub === 'send') {
+      try {
+        const sent = await store.dispatchItem(tid, qid, (id, text, opts) => sendUserMessage(cfg, id, text, opts), { isAuto: false });
+        if (!sent) return fail(res, 404, '后续消息不存在或已发送');
+        return send(res, 200, { status: 'ok', ...sent });
+      } catch (e) {
+        return fail(res, e.statusCode || 502, e.message || '立即发送失败');
+      }
+    }
+    if (req.method === 'PATCH' || sub === 'edit') {
+      let body = {};
+      try { body = await readBody(req, 16 << 20); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+      try {
+        const patch = {};
+        if (body.text !== undefined) patch.text = body.text;
+        if (Array.isArray(body.images)) patch.images = body.images;
+        if (Array.isArray(body.files)) patch.files = normalizeUploadedFiles(body.files);
+        if (Array.isArray(body.textBlocks)) patch.textBlocks = normalizeTextBlocks(body.textBlocks);
+        if (body.slashCommand !== undefined) patch.slashCommand = body.slashCommand;
+        if (body.model !== undefined) patch.model = body.model;
+        if (body.effort !== undefined) patch.effort = body.effort;
+        if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
+        const updated = store.update(tid, qid, patch);
+        if (!updated) return fail(res, 404, '后续消息不存在或已发送');
+        return send(res, 200, { status: 'ok', ...updated });
+      } catch (e) {
+        return fail(res, 400, e.message || '修改后续消息失败');
+      }
+    }
+  }
+  const mAct = /^\/api\/v2\/threads\/([^/]+)\/(send|respond|interrupt|settings|pin)$/.exec(route);
   if (req.method === 'POST' && mAct) {
     if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止执行修改或发送指令');
@@ -4306,16 +4598,26 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     const act = mAct[2];
     let body = {};
     try { body = await readBody(req, act === 'send' ? (16 << 20) : (1 << 20)); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    if (act === 'pin') {
+      try {
+        const resPin = await setConversationPinned(cfg, id, Boolean(body.pinned));
+        return send(res, 200, { status: 'ok', id: resPin.id, pinned: resPin.pinned });
+      } catch (e) {
+        return fail(res, e.httpStatus || 502, `置顶操作失败：${e.message}`);
+      }
+    }
     if (act === 'send') {
       const text = body.text ?? body.message ?? body.prompt ?? '';
       const images = Array.isArray(body.images) ? body.images : [];
+      const files = normalizeUploadedFiles(Array.isArray(body.files) ? body.files : []);
       const textBlocks = normalizeTextBlocks(Array.isArray(body.textBlocks) ? body.textBlocks : []);
-      if (!String(text).trim() && !images.length && !textBlocks.length) return fail(res, 400, '消息内容为空');
+      if (!String(text).trim() && !images.length && !files.length && !textBlocks.length) return fail(res, 400, '消息内容为空');
       const opts = {
         model: body.model,
         effort: body.effort,
         permissionMode: body.permissionMode,
         images,
+        files,
         textBlocks,
         slashCommand: body.slashCommand || null,
       };
@@ -5660,6 +5962,7 @@ function extractWsPatchFields(thread) {
     latestPlan: thread.latestPlan,
     pendingInteractions: thread.pendingInteractions,
   };
+  if (Array.isArray(thread && thread.queuedMessages)) out.queuedMessages = thread.queuedMessages;
   if (thread && thread.powertools) out.powertools = thread.powertools;
   return out;
 }
@@ -5809,7 +6112,8 @@ async function runWsV2(socket, cfg, cascadeId, url) {
         pinnedFrom = Math.max(0, estTotal - WS_MAX_WINDOW_STEPS);
       }
       const ptStamp = powertoolsBridge.getQuickStamp(cascadeId, lastSubIds);
-      const sigKey = sigNow ? `${sigNow}|${pinnedFrom}|${browsingHistory ? 1 : 0}${ptStamp ? '|' + ptStamp : ''}` : null;
+      const qStamp = getQueuedStore().getStamp(cascadeId);
+      const sigKey = sigNow ? `${sigNow}|${pinnedFrom}|${browsingHistory ? 1 : 0}${ptStamp ? '|' + ptStamp : ''}${qStamp ? '|q:' + qStamp : ''}` : null;
       if (!force && tracker.rev > 0 && !lastRunning && sigKey && sigKey === lastSig) return;
       const opts = { compact: true };
       if (pinnedFrom != null) {
@@ -5823,6 +6127,7 @@ async function runWsV2(socket, cfg, cascadeId, url) {
       if (sigRes.bgRes) opts.preloadedBgTasks = sigRes.bgRes;
       const thread = await v2Engine().getThreadV2(cfg, cascadeId, opts);
       await attachPowertools(thread, cascadeId);
+      if (thread) thread.queuedMessages = getQueuedStore().listPublic(cascadeId);
       if (closed) return;
       if (thread && thread.range) {
         lastTotalSteps = Math.max(lastTotalSteps, Number(thread.range.totalSteps) || Number(thread.range.loadedTo) || 0);
@@ -5834,7 +6139,8 @@ async function runWsV2(socket, cfg, cascadeId, url) {
       lastRunning = Boolean(thread.running);
       lastHasBg = Array.isArray(thread.backgroundTasks) && thread.backgroundTasks.length > 0;
       const nextPtStamp = powertoolsBridge.getQuickStamp(cascadeId, lastSubIds);
-      lastSig = sigNow ? `${sigNow}|${pinnedFrom}|${browsingHistory ? 1 : 0}${nextPtStamp ? '|' + nextPtStamp : ''}` : null;
+      const nextQStamp = getQueuedStore().getStamp(cascadeId);
+      lastSig = sigNow ? `${sigNow}|${pinnedFrom}|${browsingHistory ? 1 : 0}${nextPtStamp ? '|' + nextPtStamp : ''}${nextQStamp ? '|q:' + nextQStamp : ''}` : null;
       const frame = buildWsV2Frame(tracker, thread, { force });
       if (frame) {
         socket.write(wsFrame(0x1, JSON.stringify(frame)));
@@ -6252,7 +6558,24 @@ async function cmdServe() {
   log(ls.ok ? `语言服务：127.0.0.1:${ls.httpsPort}（版本 ${ls.version || '未知'}）` : `语言服务：${ls.error}`);
   const updater = getAgyUpdater(cfg);
   updater.startScheduler();
+  const qStore = getQueuedStore();
+  qStore.startDispatcher({
+    isThreadReadyForFollowup: async tid => {
+      const idx = await sessionIndex(cfg).catch(() => []);
+      const self = idx.find(x => x.id === tid);
+      if (!self) return false;
+      if (self.running || self.statusRaw === 'CASCADE_RUN_STATUS_RUNNING' || self.statusRaw === 'CASCADE_RUN_STATUS_WAITING_FOR_USER') {
+        return false;
+      }
+      const t = await v2Engine().getThreadV2(cfg, tid, { tailSteps: 40, compact: true, preloadedIdx: idx }).catch(() => null);
+      if (!t || t.running) return false;
+      if (Array.isArray(t.pendingInteractions) && t.pendingInteractions.length > 0) return false;
+      return true;
+    },
+    sendFn: (tid, text, opts) => sendUserMessage(cfg, tid, text, opts),
+  });
   const shutdown = () => {
+    try { qStore.stopDispatcher(); } catch {}
     try { updater.stopScheduler(); } catch {}
     try { flushFilesStoreSync(); } catch {}
     try { flushSessionsSync(); } catch {}
@@ -6567,6 +6890,9 @@ module.exports = {
   resetLsCacheForTest,
   readHostDefaultPermissionMode,
   syncConversationPermissionPreset,
+  setConversationPinned,
+  sanitizeUploadFilename,
+  normalizeUploadedFiles,
   powertoolsBridge,
 };
 
