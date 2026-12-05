@@ -3890,34 +3890,55 @@ function parseAgyPlanAndCredits(userStatusRes) {
   const planInfo = (planStatus.planInfo && typeof planStatus.planInfo === 'object') ? planStatus.planInfo : {};
   const rawTierName = String(userTier.name || planInfo.planName || '').trim();
   const rawTeamsTier = typeof planInfo.teamsTier === 'string' ? planInfo.teamsTier.trim() : '';
-  const credits = {
-    promptAvailable: agyNumOrNull(planStatus.availablePromptCredits),
-    promptMonthly: agyNumOrNull(planInfo.monthlyPromptCredits),
-    flowAvailable: agyNumOrNull(planStatus.availableFlowCredits),
-    flowMonthly: agyNumOrNull(planInfo.monthlyFlowCredits),
-  };
+  const tierIdStr = String(userTier.id || '').trim();
+  const isGoogleAiTier = /^g1-/i.test(tierIdStr)
+    || /^google\s+ai/i.test(String(userTier.name || '').trim())
+    || (Array.isArray(userTier.availableCredits) && userTier.availableCredits.some(c => c && /GOOGLE_ONE_AI/i.test(String(c.creditType || ''))));
+  let promptAvailable = agyNumOrNull(planStatus.availablePromptCredits);
+  let promptMonthly = agyNumOrNull(planInfo.monthlyPromptCredits);
+  let flowAvailable = agyNumOrNull(planStatus.availableFlowCredits);
+  let flowMonthly = agyNumOrNull(planInfo.monthlyFlowCredits);
+  // Google AI (g1-*) 套餐按 5h/7d 窗口配额计费，旧版 Codeium/Windsurf 固定占位值 500/50000 与 100/150000 需过滤
+  if (isGoogleAiTier) {
+    if (promptAvailable === 500 && promptMonthly === 50000) {
+      promptAvailable = null;
+      promptMonthly = null;
+    }
+    if (flowAvailable === 100 && flowMonthly === 150000) {
+      flowAvailable = null;
+      flowMonthly = null;
+    }
+  }
+  const hasAnyCredits = promptAvailable !== null || promptMonthly !== null || flowAvailable !== null || flowMonthly !== null;
+  const credits = hasAnyCredits
+    ? { promptAvailable, promptMonthly, flowAvailable, flowMonthly }
+    : null;
   const hasTierEvidence = Boolean(
-    rawTierName || userTier.id || rawTeamsTier || credits.promptAvailable !== null || credits.promptMonthly !== null
+    rawTierName || tierIdStr || rawTeamsTier || hasAnyCredits
   );
   if (!hasTierEvidence) return { plan: null, planMeta: null, credits };
   let tierKey = 'custom';
   let tierName = rawTierName || rawTeamsTier || '未知套餐';
-  const tierIdStr = String(userTier.id || '');
+  let planName = String(planInfo.planName || tierName).trim() || tierName;
   if (/ultra/i.test(rawTierName) || /ultra/i.test(tierIdStr) || /pro_ultimate|teams_tier_ultra/i.test(rawTeamsTier)) {
     tierKey = 'ultra';
     const sub = rawTierName.match(/ultra\s*([0-9a-zA-Z\-_]+)/i);
     tierName = (sub && !['plan', 'tier'].includes(sub[1].toLowerCase())) ? `Google AI Ultra (${sub[1]})` : 'Google AI Ultra';
+    planName = (sub && !['plan', 'tier'].includes(sub[1].toLowerCase())) ? `Ultra (${sub[1]})` : 'Ultra';
   } else if (/pro/i.test(rawTierName) || /pro/i.test(tierIdStr) || /^teams_tier_pro$/i.test(rawTeamsTier)) {
     tierKey = 'pro';
     tierName = 'Google AI Pro';
+    planName = 'Pro';
   } else if (/plus/i.test(rawTierName) || /plus/i.test(tierIdStr) || /^teams_tier_plus$/i.test(rawTeamsTier)) {
     tierKey = 'plus';
     tierName = 'Google AI Plus';
+    planName = 'Plus';
   } else if (/free/i.test(rawTierName) || /free/i.test(tierIdStr) || /^teams_tier_free$/i.test(rawTeamsTier)) {
     tierKey = 'free';
     tierName = 'Free';
+    planName = 'Free';
   }
-  const plan = { tierKey, tierName, planName: String(planInfo.planName || tierName), teamsTier: rawTeamsTier || null };
+  const plan = { tierKey, tierName, planName, teamsTier: rawTeamsTier || null };
   return { plan, planMeta: { ...plan, tierId: tierIdStr || null }, credits };
 }
 
@@ -6893,6 +6914,8 @@ module.exports = {
   setConversationPinned,
   sanitizeUploadFilename,
   normalizeUploadedFiles,
+  parseAgyPlanAndCredits,
+  buildAgyQuotaSnapshot,
   powertoolsBridge,
 };
 
