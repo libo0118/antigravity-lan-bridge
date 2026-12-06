@@ -76,6 +76,13 @@
   const VOICE_HOLD_TAIL_MS = 180;
   const VOICE_STREAM_INTERVAL_MS = 1100;
   const VOICE_STREAM_MIN_SEC = 0.6;
+  const VOICE_ENGINE_STORAGE_KEY = 'agy_voice_engine';
+  const DOUBAO_ASR_PRESETS = [
+    { id: 'volc.seedasr.sauc.duration', label: '豆包流式 2.0（推荐）' },
+    { id: 'volc.bigasr.auc_turbo', label: '录音极速版' },
+    { id: 'volc.bigasr.sauc.duration', label: '流式 1.0' },
+    { id: 'volc.seedasr.auc', label: '文件 2.0' },
+  ];
 
   const S = {
     authed: false,
@@ -260,6 +267,8 @@
       nativeSwitchToText: false,
       nativeFinishTimer: null,
       nativeStopResolve: null,
+      speechRec: null,
+      speechBuffer: '',
     },
     logHistory: new Map(),
     logCountWindow: [],
@@ -3329,6 +3338,7 @@
       if (thread.effort !== undefined && thread.effort !== null) S.settings.effort = thread.effort;
       if (thread.permissionMode) S.settings.permissionMode = thread.permissionMode;
       syncSettingsUi();
+      syncVoiceEngineUi();
     }
     S.lastServerSettingsSig = srvSig;
 
@@ -5878,6 +5888,12 @@
         `<div class="seg-row" id="modal-effort-seg">${effortButtonsHtml(curModel, curEffort)}</div>` +
         groupsHtml +
         `</section>` +
+        `<section class="settings-modal-section">` +
+        `<div class="settings-section-hd"><span>语音识别引擎</span><span class="settings-section-sub">${esc(getVoiceEngineDisplayLabel())}</span></div>` +
+        `<button class="btn-icon-text settings-voice-shortcut" type="button" data-open-voice-engine>` +
+        `<span>切换本机 / 豆包火山 / 本地语音引擎</span><span class="settings-section-sub">设置 →</span>` +
+        `</button>` +
+        `</section>` +
         `</div>` +
         `<div class="modal-foot"><button class="btn-primary" type="button" data-close-modal>完成</button></div>`;
       const nextBody = wrap.querySelector('.modal-body');
@@ -5912,6 +5928,10 @@
         curEffort = eBtn.dataset.pickEffort;
         saveSettings({ model: curModel, effort: curEffort });
         renderBody();
+        return;
+      }
+      if (ev.target.closest('[data-open-voice-engine]')) {
+        openVoiceEngineModal();
       }
     });
     openModal(wrap, { maxWidth: '520px' });
@@ -6105,6 +6125,7 @@
         try { inp.blur(); } catch {}
       }
       syncSettingsUi();
+      syncVoiceEngineUi();
     }
     setVisible($('mobile-more-drawer'), want);
     const btn = $('btn-mobile-more');
@@ -6262,9 +6283,10 @@
     const wavBlob = encodeWav16k(delta, sr);
 
     S.voice.streamInFlight = true;
+    const providerQs = getVoiceEnginePref() === 'doubao' ? '&provider=doubao' : '';
     const p = (async () => {
       try {
-        const res = await fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}&seq=${seq}&final=0`, {
+        const res = await fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}&seq=${seq}&final=0${providerQs}`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'audio/wav' },
@@ -6291,6 +6313,75 @@
     S.voice.streamInFlightPromise = p;
   }
 
+  function getVoiceEnginePref() {
+    const raw = lsGet(VOICE_ENGINE_STORAGE_KEY, 'native');
+    if (raw === 'doubao' || raw === 'local' || raw === 'native') return raw;
+    return 'native';
+  }
+
+  function setVoiceEnginePref(mode) {
+    const next = (mode === 'doubao' || mode === 'local') ? mode : 'native';
+    lsSet(VOICE_ENGINE_STORAGE_KEY, next);
+    if (typeof syncVoiceEngineUi === 'function') syncVoiceEngineUi();
+    return next;
+  }
+
+  function getWebSpeechRecognitionCtor() {
+    if (typeof window === 'undefined') return null;
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+
+  function getNativeAsrPlatform() {
+    const bridge = getNativeAsrBridge();
+    if (bridge && typeof bridge.getPlatform === 'function') {
+      try {
+        const p = String(bridge.getPlatform() || '').trim().toLowerCase();
+        if (p === 'harmony' || p === 'android') return p;
+      } catch {}
+    }
+    try {
+      if (typeof window !== 'undefined') {
+        if (window.__aiHubHarmonyHost || (window.top && window.top !== window && window.top.__aiHubHarmonyHost)) {
+          return 'harmony';
+        }
+      }
+    } catch {}
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    if (/harmonyos|openharmony|arkweb|hmos/i.test(ua)) return 'harmony';
+    if (/android/i.test(ua)) return 'android';
+    return 'browser';
+  }
+
+  function getVoiceEngineDisplayLabel() {
+    const pref = getVoiceEnginePref();
+    if (pref === 'doubao') return '豆包火山引擎';
+    if (pref === 'local') return '本地服务端';
+    const bridge = getNativeAsrBridge();
+    const plat = getNativeAsrPlatform();
+    if (bridge) {
+      let avail = true;
+      try {
+        if (typeof bridge.isAvailable === 'function') avail = Boolean(bridge.isAvailable());
+        else if (typeof bridge.isEnabled === 'function') avail = Boolean(bridge.isEnabled());
+      } catch {
+        avail = false;
+      }
+      if (!avail) return '本机（未启用）';
+      if (plat === 'harmony') return '本机（鸿蒙）';
+      if (plat === 'android') return '本机（安卓）';
+      return '本机（鸿蒙/安卓）';
+    }
+    if (getWebSpeechRecognitionCtor()) return '本机（浏览器）';
+    if (plat === 'harmony') return '本机（鸿蒙）';
+    if (plat === 'android') return '本机（安卓）';
+    return '本机（浏览器未就绪）';
+  }
+
+  function syncVoiceEngineUi() {
+    const sub = $('mobile-more-voice-sub');
+    if (sub) sub.textContent = getVoiceEngineDisplayLabel();
+  }
+
   function getNativeAsrBridge() {
     try {
       if (typeof window === 'undefined') return null;
@@ -6306,15 +6397,19 @@
   }
 
   function shouldUseNativeAsr() {
+    const pref = typeof getVoiceEnginePref === 'function' ? getVoiceEnginePref() : 'native';
+    if (pref === 'doubao' || pref === 'local') return false;
     const bridge = getNativeAsrBridge();
-    if (!bridge) return false;
-    try {
-      if (typeof bridge.isEnabled === 'function') return Boolean(bridge.isEnabled());
-      if (typeof bridge.isAvailable === 'function') return Boolean(bridge.isAvailable());
-      return true;
-    } catch {
-      return false;
+    if (bridge) {
+      try {
+        if (typeof bridge.isAvailable === 'function') return Boolean(bridge.isAvailable());
+        if (typeof bridge.isEnabled === 'function') return Boolean(bridge.isEnabled());
+        return true;
+      } catch {
+        return false;
+      }
     }
+    return typeof getWebSpeechRecognitionCtor === 'function' ? Boolean(getWebSpeechRecognitionCtor()) : false;
   }
 
   function clearNativeVoiceState() {
@@ -6322,6 +6417,15 @@
       clearTimeout(S.voice.nativeFinishTimer);
       S.voice.nativeFinishTimer = null;
     }
+    if (S.voice.speechRec) {
+      try {
+        S.voice.speechRec.onresult = null;
+        S.voice.speechRec.onerror = null;
+        S.voice.speechRec.onend = null;
+      } catch {}
+      S.voice.speechRec = null;
+    }
+    S.voice.speechBuffer = '';
     const resolveStop = S.voice.nativeStopResolve;
     S.voice.nativeStopResolve = null;
     S.voice.nativeActive = false;
@@ -6413,7 +6517,8 @@
 
   function startNativeVoiceRecording(opts = {}) {
     const bridge = getNativeAsrBridge();
-    if (!bridge) return false;
+    const SpeechRec = !bridge && typeof getWebSpeechRecognitionCtor === 'function' ? getWebSpeechRecognitionCtor() : null;
+    if (!bridge && !SpeechRec) return false;
     const isLive = Boolean(opts.liveMode);
     const inp = $('composer-input');
     const curVal = inp ? String(inp.value || '') : '';
@@ -6428,6 +6533,7 @@
     S.voice.nativeActive = true;
     S.voice.nativeSessionId = sid;
     S.voice.nativeText = '';
+    S.voice.speechBuffer = '';
     S.voice.nativeSwitchToText = Boolean(opts.holdMode);
     S.voice.anchorPrefix = curVal.slice(0, selStart);
     S.voice.anchorSuffix = curVal.slice(selEnd);
@@ -6449,10 +6555,60 @@
     }, VOICE_MAX_SECONDS * 1000);
 
     let started = false;
-    try {
-      started = Boolean(bridge.start(sid, VOICE_MAX_SECONDS));
-    } catch {
-      started = false;
+    if (bridge) {
+      try {
+        started = Boolean(bridge.start(sid, VOICE_MAX_SECONDS));
+      } catch {
+        started = false;
+      }
+    } else if (SpeechRec) {
+      try {
+        const rec = new SpeechRec();
+        rec.lang = 'zh-CN';
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.onresult = ev => {
+          if (!S.voice.nativeActive || S.voice.nativeSessionId !== sid) return;
+          const results = ev && ev.results;
+          if (!results) return;
+          let full = '';
+          for (let i = 0; i < results.length; i++) {
+            const alt = results[i] && results[i][0];
+            if (alt && alt.transcript) full += alt.transcript;
+          }
+          const txt = full.trim();
+          if (txt) {
+            S.voice.speechBuffer = txt;
+            handleNativeAsrEvent({ type: 'result', sessionId: sid, text: txt });
+          }
+        };
+        rec.onerror = ev => {
+          if (!S.voice.nativeActive || S.voice.nativeSessionId !== sid) return;
+          const code = ev && ev.error ? String(ev.error) : '';
+          if (code === 'aborted') return;
+          if (code === 'no-speech') {
+            handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText || S.voice.speechBuffer });
+            return;
+          }
+          const msgMap = {
+            'not-allowed': '未获得麦克风或本机语音识别权限',
+            'service-not-allowed': '浏览器未允许使用本机语音识别服务',
+            'audio-capture': '未检测到可用麦克风设备',
+            network: '本机浏览器语音服务网络不可用，可切换为豆包引擎',
+          };
+          handleNativeAsrEvent({ type: 'error', sessionId: sid, message: msgMap[code] || `本机语音识别失败（${code || 'error'}）` });
+        };
+        rec.onend = () => {
+          if (!S.voice.nativeActive || S.voice.nativeSessionId !== sid) return;
+          handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText || S.voice.speechBuffer });
+        };
+        S.voice.speechRec = rec;
+        rec.start();
+        started = true;
+      } catch {
+        S.voice.speechRec = null;
+        started = false;
+      }
     }
     if (!started) {
       releaseVoiceResources();
@@ -6490,15 +6646,23 @@
         handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
       }, 3500);
       const bridge = getNativeAsrBridge();
-      if (!bridge || typeof bridge.stop !== 'function') {
-        handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+      if (bridge && typeof bridge.stop === 'function') {
+        try {
+          bridge.stop(sid);
+        } catch {
+          handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+        }
         return;
       }
-      try {
-        bridge.stop(sid);
-      } catch {
-        handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+      if (S.voice.speechRec && typeof S.voice.speechRec.stop === 'function') {
+        try {
+          S.voice.speechRec.stop();
+        } catch {
+          handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+        }
+        return;
       }
+      handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
     });
   }
 
@@ -6506,6 +6670,14 @@
     S.voice.reqGen += 1;
     const wasNative = Boolean(S.voice.nativeActive);
     const nativeSid = S.voice.nativeSessionId;
+    const activeSpeechRec = S.voice.speechRec;
+    if (activeSpeechRec) {
+      try {
+        activeSpeechRec.onresult = null;
+        activeSpeechRec.onerror = null;
+        activeSpeechRec.onend = null;
+      } catch {}
+    }
     clearNativeVoiceState();
     if (S.voice.abortCtrl) {
       try { S.voice.abortCtrl.abort(); } catch {}
@@ -6540,9 +6712,13 @@
       if (bridge && typeof bridge.cancel === 'function') {
         try { bridge.cancel(nativeSid); } catch {}
       }
+      if (activeSpeechRec && typeof activeSpeechRec.abort === 'function') {
+        try { activeSpeechRec.abort(); } catch {}
+      }
     }
     if (sid) {
-      fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}`, {
+      const providerQs = getVoiceEnginePref() === 'doubao' ? '&provider=doubao' : '';
+      fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}${providerQs}`, {
         method: 'DELETE',
         credentials: 'same-origin',
       }).catch(() => {});
@@ -6725,13 +6901,17 @@
 
     try {
       const wavBlob = encodeWav16k(chunks, sampleRate);
-      const res = await fetch('/ai/api/asr', {
+      const isDoubao = getVoiceEnginePref() === 'doubao';
+      const reqInit = {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'audio/wav' },
         body: wavBlob,
         signal: ctrl ? ctrl.signal : undefined,
-      });
+      };
+      const res = isDoubao
+        ? await fetch('/ai/api/asr?provider=doubao', reqInit)
+        : await fetch('/ai/api/asr', reqInit);
       if (gen !== S.voice.reqGen) return;
       const raw = await res.text();
       let data = null;
@@ -6843,8 +7023,9 @@
     const headers = hasBody ? { 'Content-Type': 'audio/wav' } : undefined;
     let fallbackSingle = false;
 
+    const providerQs = getVoiceEnginePref() === 'doubao' ? '&provider=doubao' : '';
     try {
-      const res = await fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}&seq=${seq}&final=1`, {
+      const res = await fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}&seq=${seq}&final=1${providerQs}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers,
@@ -6941,6 +7122,361 @@
     });
     S.voice.stopPromise = run;
     return run;
+  }
+
+  function openVoiceEngineModal() {
+    closeSlashMenu();
+    if (isReadonly()) return;
+    const embed = isAiHubEmbed();
+    let activeEngine = getVoiceEnginePref();
+    let loadingCfg = embed;
+    let busy = false;
+    let serverCfg = { doubao: null, local: null };
+    let statusMsg = '';
+    let statusKind = 'info';
+    let formDirty = false;
+    const draft = {
+      authMode: 'apikey',
+      resourceId: 'volc.seedasr.sauc.duration',
+      apiKey: '',
+      appId: '',
+      accessToken: '',
+    };
+
+    const wrap = document.createElement('div');
+    const syncDraftFromDom = () => {
+      const ridEl = wrap.querySelector('#ve-resource-id');
+      if (ridEl) draft.resourceId = ridEl.value;
+      const keyEl = wrap.querySelector('#ve-api-key');
+      if (keyEl) draft.apiKey = keyEl.value;
+      const appEl = wrap.querySelector('#ve-app-id');
+      if (appEl) draft.appId = appEl.value;
+      const tokEl = wrap.querySelector('#ve-access-token');
+      if (tokEl) draft.accessToken = tokEl.value;
+    };
+
+    const nativeStatusText = () => {
+      const bridge = getNativeAsrBridge();
+      const plat = getNativeAsrPlatform();
+      if (bridge) {
+        let avail = true;
+        try {
+          if (typeof bridge.isAvailable === 'function') avail = Boolean(bridge.isAvailable());
+          else if (typeof bridge.isEnabled === 'function') avail = Boolean(bridge.isEnabled());
+        } catch {
+          avail = false;
+        }
+        if (!avail) return '原生桥接当前未启用，将按需回退';
+        if (plat === 'harmony') return '已连接鸿蒙原生 CoreSpeechKit，零流量';
+        if (plat === 'android') return '已连接安卓原生语音引擎，零流量';
+        return '已连接客户端原生语音引擎，零流量';
+      }
+      if (getWebSpeechRecognitionCtor()) {
+        return '检测到浏览器 Web Speech API（本机识别）';
+      }
+      return '当前环境未检测到原生桥接或浏览器语音接口';
+    };
+
+    const renderBody = () => {
+      const prevBody = wrap.querySelector('.modal-body');
+      const prevScroll = prevBody ? prevBody.scrollTop : 0;
+      const db = serverCfg.doubao;
+      const loc = serverCfg.local;
+      const dbDesc = !embed
+        ? '需通过 AI 管理中心访问后配置与使用'
+        : loadingCfg
+          ? '正在读取火山引擎配置…'
+          : (db && db.configured)
+            ? `已配置（${db.mode === 'stream' ? '流式 2.0' : '极速识别'}）`
+            : '未配置密钥，请在下方填写并保存';
+      const locDesc = !embed
+        ? '备用 · 需通过 AI 管理中心访问'
+        : (loc && loc.configured === false)
+          ? '备用 · 服务端未配置本地 ASR 地址'
+          : '备用 · 局域网自建 FunASR / Whisper';
+
+      const cards = [
+        { id: 'native', title: '本机语音（鸿蒙 / 安卓）', desc: nativeStatusText() },
+        { id: 'doubao', title: '豆包火山引擎', desc: dbDesc },
+        { id: 'local', title: '本地 PVE 服务', desc: locDesc },
+      ];
+      const cardsHtml = cards.map(c => {
+        const on = c.id === activeEngine;
+        return `<button class="settings-mode-card${on ? ' is-active' : ''}" type="button" data-pick-voice-engine="${esc(c.id)}">` +
+          `<span class="settings-mode-title"><span>${esc(c.title)}</span>${on ? '<span class="settings-mode-check">✓</span>' : ''}</span>` +
+          `<span class="settings-mode-desc">${esc(c.desc)}</span></button>`;
+      }).join('');
+
+      let configHtml = '';
+      if (!embed) {
+        configHtml = `<div class="voice-engine-status is-warn">当前为局域网直连模式，豆包火山引擎与本地 PVE 语音服务端需通过 AI 管理中心（HTTPS）访问。</div>`;
+      } else {
+        const badgeText = loadingCfg
+          ? '加载中…'
+          : (db && db.configured ? `已配置 · ${db.mode === 'stream' ? '流式' : '极速'}` : '未配置');
+        const keyPh = (db && db.apiKeyMask) ? `已存 ${db.apiKeyMask}（留空不修改）` : '输入火山控制台 API Key';
+        const appPh = (db && db.appIdMask) ? `已存 ${db.appIdMask}（留空不修改）` : '输入火山控制台 App ID';
+        const tokPh = (db && db.accessTokenMask) ? `已存 ${db.accessTokenMask}（留空不修改）` : '输入 Access Token';
+
+        const credFields = draft.authMode === 'app_token'
+          ? `<div class="voice-engine-field">` +
+            `<label for="ve-app-id"><span>App ID</span>${db && db.appIdMask ? `<span class="field-hint">${esc(db.appIdMask)}</span>` : ''}</label>` +
+            `<input id="ve-app-id" type="text" autocomplete="off" value="${esc(draft.appId)}" placeholder="${esc(appPh)}" ${busy ? 'disabled' : ''}>` +
+            `</div>` +
+            `<div class="voice-engine-field">` +
+            `<label for="ve-access-token"><span>Access Token</span>${db && db.accessTokenMask ? `<span class="field-hint">${esc(db.accessTokenMask)}</span>` : ''}</label>` +
+            `<input id="ve-access-token" type="password" autocomplete="new-password" value="${esc(draft.accessToken)}" placeholder="${esc(tokPh)}" ${busy ? 'disabled' : ''}>` +
+            `</div>`
+          : `<div class="voice-engine-field">` +
+            `<label for="ve-api-key"><span>API Key</span>${db && db.apiKeyMask ? `<span class="field-hint">${esc(db.apiKeyMask)}</span>` : ''}</label>` +
+            `<input id="ve-api-key" type="password" autocomplete="new-password" value="${esc(draft.apiKey)}" placeholder="${esc(keyPh)}" ${busy ? 'disabled' : ''}>` +
+            `</div>`;
+
+        const presetsHtml = DOUBAO_ASR_PRESETS.map(p => {
+          const on = String(draft.resourceId || '').trim() === p.id;
+          return `<button class="voice-engine-preset-btn${on ? ' is-active' : ''}" type="button" data-ve-preset="${esc(p.id)}" ${busy ? 'disabled' : ''}>${esc(p.label)}</button>`;
+        }).join('');
+
+        const statusHtml = statusMsg
+          ? `<div class="voice-engine-status is-${esc(statusKind)}">${esc(statusMsg)}</div>`
+          : '';
+
+        configHtml = `<section class="settings-modal-section">` +
+          `<div class="settings-section-hd"><span>豆包火山引擎配置</span><span class="settings-section-sub">${esc(badgeText)}</span></div>` +
+          `<div class="voice-engine-form">` +
+          `<div class="voice-engine-field">` +
+          `<label><span>鉴权方式</span></label>` +
+          `<div class="seg-row">` +
+          `<button class="seg-btn${draft.authMode === 'apikey' ? ' is-active' : ''}" type="button" data-doubao-auth="apikey" ${busy ? 'disabled' : ''}>API Key（新版）</button>` +
+          `<button class="seg-btn${draft.authMode === 'app_token' ? ' is-active' : ''}" type="button" data-doubao-auth="app_token" ${busy ? 'disabled' : ''}>AppID + Access Token</button>` +
+          `</div>` +
+          `</div>` +
+          credFields +
+          `<div class="voice-engine-field">` +
+          `<label for="ve-resource-id"><span>Resource ID</span><span class="field-hint">支持快捷选择或手填</span></label>` +
+          `<div class="voice-engine-presets">${presetsHtml}</div>` +
+          `<input id="ve-resource-id" type="text" autocomplete="off" value="${esc(draft.resourceId)}" placeholder="volc.seedasr.sauc.duration" ${busy ? 'disabled' : ''}>` +
+          `</div>` +
+          statusHtml +
+          `<div class="voice-engine-actions">` +
+          `<button id="btn-ve-save" class="btn-primary" type="button" ${busy ? 'disabled' : ''}>保存火山配置</button>` +
+          `<button id="btn-ve-test" class="btn-icon-text" type="button" ${busy ? 'disabled' : ''}>测试连接</button>` +
+          `${(db && db.configured) ? `<button id="btn-ve-clear" class="btn-ghost" type="button" ${busy ? 'disabled' : ''}>清空密钥</button>` : ''}` +
+          `</div>` +
+          `</div>` +
+          `</section>`;
+      }
+
+      wrap.innerHTML =
+        `<div class="modal-head"><h3 class="modal-title">语音引擎设置</h3>` +
+        `<button class="icon-btn" type="button" data-close-modal aria-label="关闭">✕</button></div>` +
+        `<div class="modal-body">` +
+        `<section class="settings-modal-section">` +
+        `<div class="settings-section-hd"><span>默认语音识别引擎</span><span class="settings-section-sub">${esc(getVoiceEngineDisplayLabel())}</span></div>` +
+        `<div class="settings-mode-grid voice-engine-grid">${cardsHtml}</div>` +
+        `</section>` +
+        configHtml +
+        `</div>` +
+        `<div class="modal-foot"><button class="btn-primary" type="button" data-close-modal>完成</button></div>`;
+      const nextBody = wrap.querySelector('.modal-body');
+      if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+    };
+
+    const loadServerConfig = async () => {
+      if (!embed) return;
+      try {
+        const res = await fetch('/ai/api/asr/config', { credentials: 'same-origin' });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (!wrap.isConnected) return;
+        loadingCfg = false;
+        if (res.ok && data && data.ok !== false) {
+          serverCfg = { doubao: data.doubao || null, local: data.local || null };
+          if (!formDirty && serverCfg.doubao) {
+            if (serverCfg.doubao.authMode === 'app_token' || serverCfg.doubao.authMode === 'apikey') {
+              draft.authMode = serverCfg.doubao.authMode;
+            }
+            if (serverCfg.doubao.resourceId) {
+              draft.resourceId = serverCfg.doubao.resourceId;
+            }
+          }
+        } else if (data && data.message) {
+          statusMsg = data.message;
+          statusKind = 'warn';
+        }
+      } catch {
+        if (!wrap.isConnected) return;
+        loadingCfg = false;
+        statusMsg = '读取服务端语音配置失败，请检查 AI 管理中心连接';
+        statusKind = 'warn';
+      }
+      if (wrap.isConnected) renderBody();
+    };
+
+    const buildConfigPayload = () => {
+      syncDraftFromDom();
+      const payload = {
+        authMode: draft.authMode === 'app_token' ? 'app_token' : 'apikey',
+        resourceId: String(draft.resourceId || '').trim(),
+      };
+      if (payload.authMode === 'apikey') {
+        const k = String(draft.apiKey || '').trim();
+        if (k) payload.apiKey = k;
+      } else {
+        const appId = String(draft.appId || '').trim();
+        const tok = String(draft.accessToken || '').trim();
+        if (appId) payload.appId = appId;
+        if (tok) payload.accessToken = tok;
+      }
+      return payload;
+    };
+
+    const handleSaveConfig = async (clearDoubao = false) => {
+      if (busy) return;
+      const payload = clearDoubao ? { clearDoubao: true } : buildConfigPayload();
+      if (!clearDoubao && !/^[a-zA-Z0-9._-]{3,80}$/.test(payload.resourceId || '')) {
+        statusMsg = 'Resource ID 格式无效（3-80 位字母、数字、点、下划线或连字符）';
+        statusKind = 'err';
+        renderBody();
+        return;
+      }
+      busy = true;
+      statusMsg = clearDoubao ? '正在清空火山密钥…' : '正在保存火山配置…';
+      statusKind = 'info';
+      renderBody();
+      try {
+        const res = await fetch('/ai/api/asr/config', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (!wrap.isConnected) return;
+        if (!res.ok || !data || data.ok === false) {
+          statusMsg = (data && (data.message || data.error)) || `保存配置失败（HTTP ${res.status}）`;
+          statusKind = 'err';
+        } else {
+          serverCfg = { doubao: data.doubao || null, local: data.local || null };
+          draft.apiKey = '';
+          draft.appId = '';
+          draft.accessToken = '';
+          formDirty = false;
+          if (serverCfg.doubao && serverCfg.doubao.resourceId) {
+            draft.resourceId = serverCfg.doubao.resourceId;
+          }
+          const db = serverCfg.doubao;
+          statusMsg = clearDoubao
+            ? '已清空豆包火山密钥'
+            : (db && db.configured
+              ? `配置已保存（${db.mode === 'stream' ? '流式 2.0' : '极速识别'} · ${db.resourceId}）`
+              : '配置已保存（当前尚未填完整密钥）');
+          statusKind = (clearDoubao || (db && db.configured)) ? 'ok' : 'warn';
+          syncVoiceEngineUi();
+        }
+      } catch (err) {
+        if (!wrap.isConnected) return;
+        statusMsg = (err && err.message) ? `保存失败：${err.message}` : '保存请求失败，请检查网络';
+        statusKind = 'err';
+      } finally {
+        busy = false;
+        if (wrap.isConnected) renderBody();
+      }
+    };
+
+    const handleTestConnection = async () => {
+      if (busy) return;
+      const payload = buildConfigPayload();
+      busy = true;
+      statusMsg = '正在测试豆包火山引擎连通性…';
+      statusKind = 'info';
+      renderBody();
+      try {
+        const res = await fetch('/ai/api/asr/test', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (!wrap.isConnected) return;
+        if (!res.ok || !data || data.ok === false) {
+          statusMsg = (data && (data.message || data.error)) || `连通性测试失败（HTTP ${res.status}）`;
+          statusKind = 'err';
+        } else {
+          const modeLabel = data.mode === 'stream' ? '流式 2.0' : '极速识别';
+          const lat = typeof data.latencyMs === 'number' ? ` · ${data.latencyMs}ms` : '';
+          statusMsg = `连接成功（${modeLabel}${lat}）${data.message ? ` · ${data.message}` : ''}`;
+          statusKind = 'ok';
+        }
+      } catch (err) {
+        if (!wrap.isConnected) return;
+        statusMsg = (err && err.message) ? `测试失败：${err.message}` : '测试请求失败，请检查网络';
+        statusKind = 'err';
+      } finally {
+        busy = false;
+        if (wrap.isConnected) renderBody();
+      }
+    };
+
+    wrap.addEventListener('input', ev => {
+      if (ev.target && ev.target.closest('#ve-resource-id, #ve-api-key, #ve-app-id, #ve-access-token')) {
+        formDirty = true;
+        syncDraftFromDom();
+        if (ev.target.id === 've-resource-id') {
+          const curRid = String(draft.resourceId || '').trim();
+          wrap.querySelectorAll('[data-ve-preset]').forEach(btn => {
+            btn.classList.toggle('is-active', btn.dataset.vePreset === curRid);
+          });
+        }
+      }
+    });
+
+    wrap.addEventListener('click', ev => {
+      const card = ev.target.closest('[data-pick-voice-engine]');
+      if (card) {
+        syncDraftFromDom();
+        activeEngine = setVoiceEnginePref(card.dataset.pickVoiceEngine);
+        renderBody();
+        return;
+      }
+      const authBtn = ev.target.closest('[data-doubao-auth]');
+      if (authBtn && !busy) {
+        syncDraftFromDom();
+        formDirty = true;
+        draft.authMode = authBtn.dataset.doubaoAuth === 'app_token' ? 'app_token' : 'apikey';
+        renderBody();
+        return;
+      }
+      const presetBtn = ev.target.closest('[data-ve-preset]');
+      if (presetBtn && !busy) {
+        syncDraftFromDom();
+        formDirty = true;
+        draft.resourceId = presetBtn.dataset.vePreset || 'volc.seedasr.sauc.duration';
+        renderBody();
+        return;
+      }
+      if (ev.target.closest('#btn-ve-save')) {
+        handleSaveConfig(false);
+        return;
+      }
+      if (ev.target.closest('#btn-ve-test')) {
+        handleTestConnection();
+        return;
+      }
+      if (ev.target.closest('#btn-ve-clear')) {
+        handleSaveConfig(true);
+      }
+    });
+
+    renderBody();
+    openModal(wrap, { maxWidth: '540px' });
+    loadServerConfig();
   }
   function openDiffModal(files, initialPath = '', opts = {}) {
     const list = Array.isArray(files) ? files : [];
@@ -8739,6 +9275,8 @@
           startVoiceRecording({ liveMode: true });
         } else if (act === 'settings') {
           openComposerSettingsModal();
+        } else if (act === 'voice-engine') {
+          openVoiceEngineModal();
         }
       });
     }
@@ -9148,6 +9686,7 @@
     });
     syncComposerPlaceholder();
     syncMobileComposerUi();
+    syncVoiceEngineUi();
 
     bindLoginEvents();
     bindSidebarEvents();

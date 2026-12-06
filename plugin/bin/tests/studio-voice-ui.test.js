@@ -530,3 +530,232 @@ test('鸿蒙原生 CoreSpeechKit JSBridge: 支持同源 iframe 探测、实时/�
   fakeBridge.enabled = false;
   assert.equal(api.shouldUseNativeAsr(), false);
 });
+
+test('语音引擎切换 UI 与豆包/本机路由契约: HTML/CSS/JS 关键节点与切换逻辑完整', async () => {
+  // HTML 检查
+  assert.ok(html.includes('data-mobile-action="voice-engine"'), 'studio.html 缺少 data-mobile-action="voice-engine"');
+  assert.ok(html.includes('id="mobile-more-voice-sub"'), 'studio.html 缺少 id="mobile-more-voice-sub"');
+
+  // CSS 检查
+  for (const token of [
+    '.mobile-more-tile-wide',
+    '.mobile-more-tile-copy',
+    '.voice-engine-form',
+    '.voice-engine-field',
+    '.voice-engine-status',
+    '.voice-engine-actions',
+  ]) {
+    assert.ok(css.includes(token), `studio.css 缺少 ${token}`);
+  }
+
+  // JS 符号与 API 路由检查（仍禁止 apiFetch/withBase 请求 /ai/api/asr）
+  for (const sym of [
+    'VOICE_ENGINE_STORAGE_KEY',
+    'function getVoiceEnginePref(',
+    'function setVoiceEnginePref(',
+    'function getNativeAsrPlatform(',
+    'function getWebSpeechRecognitionCtor(',
+    'function syncVoiceEngineUi(',
+    'function openVoiceEngineModal(',
+    '?provider=doubao',
+    '&provider=doubao',
+    '/ai/api/asr/config',
+    '/ai/api/asr/test',
+  ]) {
+    assert.ok(appJs.includes(sym), `studio-app.js 缺少 ${sym}`);
+  }
+  assert.doesNotMatch(appJs, /apiFetch\(\s*[^)]*\/ai\/api\/asr/);
+  assert.doesNotMatch(appJs, /withBase\(\s*['"`]\/ai\/api\/asr/);
+
+  // 沙箱行为验证：native <-> doubao <-> local 切换、平台探测、Web SpeechRecognition 回退接管
+  const store = new Map();
+  let uiSyncCount = 0;
+  const subEl = { textContent: '' };
+  const speechInstances = [];
+  class FakeSpeechRecognition {
+    constructor() {
+      this.lang = '';
+      this.interimResults = false;
+      this.continuous = false;
+      this.started = false;
+      this.stopped = false;
+      this.aborted = false;
+      this.onresult = null;
+      this.onerror = null;
+      this.onend = null;
+      speechInstances.push(this);
+    }
+    start() { this.started = true; }
+    stop() {
+      this.stopped = true;
+      if (typeof this.onend === 'function') this.onend();
+    }
+    abort() { this.aborted = true; }
+  }
+
+  const inp = {
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    scrollHeight: 40,
+    scrollTop: 0,
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+  };
+  const S = {
+    voice: {
+      state: 'idle',
+      liveMode: false,
+      holdActive: false,
+      holdPointerId: null,
+      holdCancel: false,
+      holdFinishing: false,
+      anchorPrefix: '',
+      anchorSuffix: '',
+      lastAppliedValue: '',
+      startedAt: 0,
+      tickTimer: null,
+      maxTimer: null,
+      tailTimer: null,
+      reqGen: 0,
+      nativeActive: false,
+      nativeSessionId: '',
+      nativeText: '',
+      nativeSwitchToText: false,
+      nativeFinishTimer: null,
+      nativeStopResolve: null,
+      speechRec: null,
+      speechBuffer: '',
+      streamSessionId: '',
+      streamPendingChunks: [],
+      chunks: [],
+    },
+  };
+  const fns = [
+    'lsGet',
+    'lsSet',
+    'smartJoinVoiceText',
+    'applyLiveVoiceText',
+    'getNativeAsrBridge',
+    'getVoiceEnginePref',
+    'setVoiceEnginePref',
+    'getWebSpeechRecognitionCtor',
+    'getNativeAsrPlatform',
+    'getVoiceEngineDisplayLabel',
+    'syncVoiceEngineUi',
+    'shouldUseNativeAsr',
+    'clearNativeVoiceState',
+    'handleNativeAsrEvent',
+    'startNativeVoiceRecording',
+    'finalizeNativeVoiceRecording',
+    'cancelVoiceRecording',
+  ].map(name => extractFunctionSource(appJs, name)).join('\n');
+
+  const winObj = {
+    webkitSpeechRecognition: FakeSpeechRecognition,
+    __aiHubHarmonyHost: false,
+    top: null,
+  };
+  winObj.top = winObj;
+
+  const ctx = {
+    VOICE_ENGINE_STORAGE_KEY: 'agy_voice_engine',
+    VOICE_MAX_SECONDS: 120,
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+    },
+    window: winObj,
+    navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0' },
+    document: { activeElement: inp },
+    S,
+    $: id => {
+      if (id === 'mobile-more-voice-sub') return subEl;
+      if (id === 'composer-input') return inp;
+      return null;
+    },
+    isReadonly: () => false,
+    isMobileLayout: () => true,
+    setMobileInputMode: () => {},
+    insertVoiceTextIntoComposer: txt => { inp.value += txt; },
+    genVoiceSessionId: () => 'sid_web_speech_01',
+    releaseVoiceResources: () => {
+      if (S.voice.tickTimer) { clearInterval(S.voice.tickTimer); S.voice.tickTimer = null; }
+      if (S.voice.maxTimer) { clearTimeout(S.voice.maxTimer); S.voice.maxTimer = null; }
+    },
+    autoGrowInput: () => {},
+    saveCurrentDraft: () => {},
+    syncComposerState: () => {},
+    syncVoiceUi: () => { uiSyncCount += 1; },
+    showToast: () => {},
+    stopAndTranscribeVoice: () => {},
+    fetch: () => Promise.resolve({ ok: true }),
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+    Date,
+    String,
+    Boolean,
+    Promise,
+  };
+
+  const api = vm.runInNewContext(
+    `${fns}\n({ getVoiceEnginePref, setVoiceEnginePref, getNativeAsrPlatform, getWebSpeechRecognitionCtor, shouldUseNativeAsr, syncVoiceEngineUi, startNativeVoiceRecording, finalizeNativeVoiceRecording, cancelVoiceRecording })`,
+    ctx
+  );
+
+  // 默认 native + 无 bridge 时：探测到 Android UA & Web SpeechRecognition，shouldUseNativeAsr 为 true
+  assert.equal(api.getVoiceEnginePref(), 'native');
+  assert.equal(api.getNativeAsrPlatform(), 'android');
+  assert.equal(api.getWebSpeechRecognitionCtor(), FakeSpeechRecognition);
+  assert.equal(api.shouldUseNativeAsr(), true);
+  api.syncVoiceEngineUi();
+  assert.equal(subEl.textContent, '本机（浏览器）');
+
+  // 无 bridge 时使用 Web SpeechRecognition 平滑接管 liveMode
+  assert.equal(api.startNativeVoiceRecording({ liveMode: true }), true);
+  assert.equal(speechInstances.length, 1);
+  const rec1 = speechInstances[0];
+  assert.equal(rec1.lang, 'zh-CN');
+  assert.equal(rec1.interimResults, true);
+  assert.equal(rec1.continuous, true);
+  assert.equal(rec1.started, true);
+  rec1.onresult({ results: [[{ transcript: '浏览器本机语音' }]] });
+  assert.equal(inp.value, '浏览器本机语音');
+  await api.finalizeNativeVoiceRecording();
+  assert.equal(rec1.stopped, true);
+  assert.equal(S.voice.state, 'idle');
+  assert.equal(S.voice.nativeActive, false);
+
+  // 无 bridge 时取消录音触发 abort
+  assert.equal(api.startNativeVoiceRecording({ liveMode: true }), true);
+  const rec2 = speechInstances[1];
+  api.cancelVoiceRecording({ silent: true });
+  assert.equal(rec2.aborted, true);
+  assert.equal(S.voice.state, 'idle');
+
+  // 切换到 doubao / local 后应关闭本机优先并更新副标题
+  assert.equal(api.setVoiceEnginePref('doubao'), 'doubao');
+  assert.equal(api.getVoiceEnginePref(), 'doubao');
+  assert.equal(api.shouldUseNativeAsr(), false);
+  assert.equal(subEl.textContent, '豆包火山引擎');
+
+  assert.equal(api.setVoiceEnginePref('local'), 'local');
+  assert.equal(api.getVoiceEnginePref(), 'local');
+  assert.equal(api.shouldUseNativeAsr(), false);
+  assert.equal(subEl.textContent, '本地服务端');
+
+  // 切回 native 且挂载鸿蒙 bridge（含 getPlatform）
+  winObj.__aiHubNativeAsr = {
+    getPlatform: () => 'harmony',
+    isAvailable: () => true,
+    start: () => true,
+    stop: () => true,
+    cancel: () => true,
+  };
+  assert.equal(api.setVoiceEnginePref('native'), 'native');
+  assert.equal(api.getNativeAsrPlatform(), 'harmony');
+  assert.equal(api.shouldUseNativeAsr(), true);
+  assert.equal(subEl.textContent, '本机（鸿蒙）');
+  assert.ok(uiSyncCount >= 1);
+});
