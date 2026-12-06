@@ -254,6 +254,12 @@
       tailTimer: null,
       abortCtrl: null,
       reqGen: 0,
+      nativeActive: false,
+      nativeSessionId: '',
+      nativeText: '',
+      nativeSwitchToText: false,
+      nativeFinishTimer: null,
+      nativeStopResolve: null,
     },
     logHistory: new Map(),
     logCountWindow: [],
@@ -6285,8 +6291,222 @@
     S.voice.streamInFlightPromise = p;
   }
 
+  function getNativeAsrBridge() {
+    try {
+      if (typeof window === 'undefined') return null;
+      if (window.__aiHubNativeAsr && typeof window.__aiHubNativeAsr.start === 'function') {
+        return window.__aiHubNativeAsr;
+      }
+      if (window.top && window.top !== window && window.top.__aiHubNativeAsr
+        && typeof window.top.__aiHubNativeAsr.start === 'function') {
+        return window.top.__aiHubNativeAsr;
+      }
+    } catch {}
+    return null;
+  }
+
+  function shouldUseNativeAsr() {
+    const bridge = getNativeAsrBridge();
+    if (!bridge) return false;
+    try {
+      if (typeof bridge.isEnabled === 'function') return Boolean(bridge.isEnabled());
+      if (typeof bridge.isAvailable === 'function') return Boolean(bridge.isAvailable());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearNativeVoiceState() {
+    if (S.voice.nativeFinishTimer) {
+      clearTimeout(S.voice.nativeFinishTimer);
+      S.voice.nativeFinishTimer = null;
+    }
+    const resolveStop = S.voice.nativeStopResolve;
+    S.voice.nativeStopResolve = null;
+    S.voice.nativeActive = false;
+    S.voice.nativeSessionId = '';
+    S.voice.nativeText = '';
+    S.voice.nativeSwitchToText = false;
+    if (typeof resolveStop === 'function') {
+      try { resolveStop(); } catch {}
+    }
+  }
+
+  function handleNativeAsrEvent(detail) {
+    if (!S.voice.nativeActive || !detail || typeof detail !== 'object') return;
+    const sid = String(detail.sessionId || '');
+    if (!sid || sid !== S.voice.nativeSessionId) return;
+    const evType = String(detail.type || '');
+    if (evType === 'started') return;
+    if (evType === 'result') {
+      const txt = String(detail.text || '').trim();
+      if (txt) {
+        S.voice.nativeText = txt;
+        if (S.voice.liveMode) {
+          applyLiveVoiceText(txt);
+        }
+      }
+      return;
+    }
+    if (evType === 'complete') {
+      clearTimeout(S.voice.tailTimer);
+      S.voice.tailTimer = null;
+      releaseVoiceResources();
+      const finalText = String(detail.text || S.voice.nativeText || '').trim();
+      const isLive = Boolean(S.voice.liveMode);
+      const switchToText = Boolean(S.voice.nativeSwitchToText);
+      clearNativeVoiceState();
+      S.voice.liveMode = false;
+      S.voice.holdActive = false;
+      S.voice.holdPointerId = null;
+      S.voice.holdCancel = false;
+      S.voice.holdFinishing = false;
+      S.voice.state = 'idle';
+      if (finalText) {
+        if (isLive) {
+          applyLiveVoiceText(finalText);
+        } else {
+          if (switchToText && isMobileLayout()) {
+            setMobileInputMode('text', { focus: false });
+          }
+          insertVoiceTextIntoComposer(finalText);
+        }
+      } else if (!isLive || S.voice.lastAppliedValue === `${S.voice.anchorPrefix}${S.voice.anchorSuffix}`) {
+        showToast('未识别到有效语音', 'info', 2200);
+      }
+      syncVoiceUi();
+      autoGrowInput();
+      return;
+    }
+    if (evType === 'error') {
+      clearTimeout(S.voice.tailTimer);
+      S.voice.tailTimer = null;
+      releaseVoiceResources();
+      clearNativeVoiceState();
+      S.voice.liveMode = false;
+      S.voice.holdActive = false;
+      S.voice.holdPointerId = null;
+      S.voice.holdCancel = false;
+      S.voice.holdFinishing = false;
+      S.voice.state = 'idle';
+      showToast(String(detail.message || '本机语音识别失败'), 'error', 3600);
+      syncVoiceUi();
+      autoGrowInput();
+      return;
+    }
+    if (evType === 'cancelled') {
+      clearTimeout(S.voice.tailTimer);
+      S.voice.tailTimer = null;
+      releaseVoiceResources();
+      clearNativeVoiceState();
+      S.voice.liveMode = false;
+      S.voice.holdActive = false;
+      S.voice.holdPointerId = null;
+      S.voice.holdCancel = false;
+      S.voice.holdFinishing = false;
+      S.voice.state = 'idle';
+      syncVoiceUi();
+      autoGrowInput();
+    }
+  }
+
+  function startNativeVoiceRecording(opts = {}) {
+    const bridge = getNativeAsrBridge();
+    if (!bridge) return false;
+    const isLive = Boolean(opts.liveMode);
+    const inp = $('composer-input');
+    const curVal = inp ? String(inp.value || '') : '';
+    const hasSel = inp && document.activeElement === inp
+      && typeof inp.selectionStart === 'number' && typeof inp.selectionEnd === 'number';
+    const selStart = hasSel ? inp.selectionStart : curVal.length;
+    const selEnd = hasSel ? inp.selectionEnd : curVal.length;
+    const sid = genVoiceSessionId();
+
+    S.voice.reqGen += 1;
+    S.voice.liveMode = isLive;
+    S.voice.nativeActive = true;
+    S.voice.nativeSessionId = sid;
+    S.voice.nativeText = '';
+    S.voice.nativeSwitchToText = Boolean(opts.holdMode);
+    S.voice.anchorPrefix = curVal.slice(0, selStart);
+    S.voice.anchorSuffix = curVal.slice(selEnd);
+    S.voice.lastAppliedValue = curVal;
+    S.voice.startedAt = Date.now();
+    S.voice.state = 'recording';
+    S.voice.tickTimer = setInterval(() => {
+      if (S.voice.state === 'recording') syncVoiceUi();
+    }, 250);
+    S.voice.maxTimer = setTimeout(() => {
+      if (S.voice.state === 'recording') {
+        const fromHold = Boolean(opts.holdMode || S.voice.holdActive);
+        S.voice.holdActive = false;
+        S.voice.holdPointerId = null;
+        S.voice.holdCancel = false;
+        showToast(`已达单次录音上限（${VOICE_MAX_SECONDS} 秒），正在转写…`, 'info', 2400);
+        stopAndTranscribeVoice({ switchToTextOnResult: fromHold });
+      }
+    }, VOICE_MAX_SECONDS * 1000);
+
+    let started = false;
+    try {
+      started = Boolean(bridge.start(sid, VOICE_MAX_SECONDS));
+    } catch {
+      started = false;
+    }
+    if (!started) {
+      releaseVoiceResources();
+      clearNativeVoiceState();
+      S.voice.liveMode = false;
+      S.voice.holdActive = false;
+      S.voice.holdPointerId = null;
+      S.voice.holdCancel = false;
+      S.voice.state = 'idle';
+      showToast('无法启动本机语音识别', 'error', 3200);
+      syncVoiceUi();
+      return false;
+    }
+    syncVoiceUi();
+    autoGrowInput();
+    return true;
+  }
+
+  function finalizeNativeVoiceRecording(opts = {}) {
+    if (!S.voice.nativeActive) return Promise.resolve();
+    const sid = S.voice.nativeSessionId;
+    S.voice.nativeSwitchToText = Boolean((opts && opts.switchToTextOnResult) || S.voice.nativeSwitchToText);
+    S.voice.holdActive = false;
+    S.voice.holdPointerId = null;
+    S.voice.holdCancel = false;
+    S.voice.holdFinishing = false;
+    releaseVoiceResources();
+    S.voice.state = 'transcribing';
+    syncVoiceUi();
+
+    return new Promise(resolve => {
+      S.voice.nativeStopResolve = resolve;
+      S.voice.nativeFinishTimer = setTimeout(() => {
+        S.voice.nativeFinishTimer = null;
+        handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+      }, 3500);
+      const bridge = getNativeAsrBridge();
+      if (!bridge || typeof bridge.stop !== 'function') {
+        handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+        return;
+      }
+      try {
+        bridge.stop(sid);
+      } catch {
+        handleNativeAsrEvent({ type: 'complete', sessionId: sid, text: S.voice.nativeText });
+      }
+    });
+  }
+
   function cancelVoiceRecording(opts = {}) {
     S.voice.reqGen += 1;
+    const wasNative = Boolean(S.voice.nativeActive);
+    const nativeSid = S.voice.nativeSessionId;
+    clearNativeVoiceState();
     if (S.voice.abortCtrl) {
       try { S.voice.abortCtrl.abort(); } catch {}
       S.voice.abortCtrl = null;
@@ -6315,6 +6535,12 @@
     S.voice.state = 'idle';
     syncVoiceUi();
     autoGrowInput();
+    if (wasNative && nativeSid) {
+      const bridge = getNativeAsrBridge();
+      if (bridge && typeof bridge.cancel === 'function') {
+        try { bridge.cancel(nativeSid); } catch {}
+      }
+    }
     if (sid) {
       fetch(`/ai/api/asr/stream?session=${encodeURIComponent(sid)}`, {
         method: 'DELETE',
@@ -6328,6 +6554,9 @@
 
   async function startVoiceRecording(opts = {}) {
     if (isReadonly() || S.voice.state !== 'idle' || S.voice.starting) return false;
+    if (shouldUseNativeAsr()) {
+      return startNativeVoiceRecording(opts);
+    }
     if (!isAiHubEmbed()) {
       showToast('当前直连模式未配置语音服务，请通过 AI 管理中心访问', 'warn', 3600);
       return false;
@@ -6676,6 +6905,10 @@
     if (S.voice.stopPromise) return S.voice.stopPromise;
     if (S.voice.state !== 'recording') return Promise.resolve();
     const run = (async () => {
+      if (S.voice.nativeActive) {
+        await finalizeNativeVoiceRecording(opts);
+        return;
+      }
       if (!isAiHubEmbed()) {
         S.voice.reqGen += 1;
         releaseVoiceResources();
@@ -8518,7 +8751,7 @@
         ev.preventDefault();
         closeSlashMenu();
         setMobileMoreOpen(false);
-        if (!isAiHubEmbed() || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        if (!shouldUseNativeAsr() && (!isAiHubEmbed() || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function')) {
           startVoiceRecording({ holdMode: true });
           return;
         }
@@ -8906,6 +9139,13 @@
       window.visualViewport.addEventListener('scroll', () => scheduleSyncViewport(false));
     }
     window.addEventListener('resize', () => scheduleSyncViewport(true));
+    window.addEventListener('message', ev => {
+      if (ev.origin !== window.location.origin) return;
+      const d = ev.data;
+      if (d && d.type === 'aihub:native-asr' && d.detail) {
+        handleNativeAsrEvent(d.detail);
+      }
+    });
     syncComposerPlaceholder();
     syncMobileComposerUi();
 

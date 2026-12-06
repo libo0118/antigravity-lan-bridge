@@ -395,3 +395,138 @@ test('实时语音失焦与外部交互立即打断停麦: 覆盖 interruptLiveV
   const visSrc = extractFunctionSource(appJs, 'handleVisibilityStateChange');
   assert.ok(visSrc.includes('interruptLiveVoiceRecording()'), 'handleVisibilityStateChange 不可见时应打断停麦');
 });
+
+test('鸿蒙原生 CoreSpeechKit JSBridge: 支持同源 iframe 探测、实时/按住模式回调与取消清理', () => {
+  for (const sym of [
+    'function getNativeAsrBridge(',
+    'function shouldUseNativeAsr(',
+    'function handleNativeAsrEvent(',
+    'function startNativeVoiceRecording(',
+    'function finalizeNativeVoiceRecording(',
+    '__aiHubNativeAsr',
+    'aihub:native-asr',
+  ]) {
+    assert.ok(appJs.includes(sym), `studio-app.js 缺少 ${sym}`);
+  }
+  assert.match(appJs, /ev\.origin !== window\.location\.origin[\s\S]*?aihub:native-asr[\s\S]*?handleNativeAsrEvent/);
+
+  const bridgeCalls = [];
+  const toasts = [];
+  const inserted = [];
+  let mobileMode = 'voice';
+  const inp = {
+    value: '前缀',
+    selectionStart: 2,
+    selectionEnd: 2,
+    scrollHeight: 40,
+    scrollTop: 0,
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+  };
+  const fakeBridge = {
+    enabled: true,
+    isEnabled() { return this.enabled; },
+    start(sid, maxSec) { bridgeCalls.push(['start', sid, maxSec]); return true; },
+    stop(sid) { bridgeCalls.push(['stop', sid]); return true; },
+    cancel(sid) { bridgeCalls.push(['cancel', sid]); return true; },
+  };
+  const S = {
+    voice: {
+      state: 'idle',
+      liveMode: false,
+      holdActive: false,
+      holdPointerId: null,
+      holdCancel: false,
+      holdFinishing: false,
+      anchorPrefix: '',
+      anchorSuffix: '',
+      lastAppliedValue: '',
+      startedAt: 0,
+      tickTimer: null,
+      maxTimer: null,
+      tailTimer: null,
+      reqGen: 0,
+      nativeActive: false,
+      nativeSessionId: '',
+      nativeText: '',
+      nativeSwitchToText: false,
+      nativeFinishTimer: null,
+      nativeStopResolve: null,
+    },
+  };
+  const fns = [
+    'smartJoinVoiceText',
+    'applyLiveVoiceText',
+    'getNativeAsrBridge',
+    'shouldUseNativeAsr',
+    'clearNativeVoiceState',
+    'handleNativeAsrEvent',
+    'startNativeVoiceRecording',
+    'finalizeNativeVoiceRecording',
+  ].map(name => extractFunctionSource(appJs, name)).join('\n');
+
+  const ctx = {
+    window: { top: { __aiHubNativeAsr: fakeBridge } },
+    document: { activeElement: inp },
+    S,
+    VOICE_MAX_SECONDS: 120,
+    $: id => (id === 'composer-input' ? inp : null),
+    isReadonly: () => false,
+    isMobileLayout: () => true,
+    setMobileInputMode: mode => { mobileMode = mode; },
+    insertVoiceTextIntoComposer: txt => { inserted.push(txt); },
+    genVoiceSessionId: () => 'sid_native_01',
+    releaseVoiceResources: () => {
+      if (S.voice.tickTimer) { clearInterval(S.voice.tickTimer); S.voice.tickTimer = null; }
+      if (S.voice.maxTimer) { clearTimeout(S.voice.maxTimer); S.voice.maxTimer = null; }
+    },
+    autoGrowInput: () => {},
+    saveCurrentDraft: () => {},
+    syncComposerState: () => {},
+    syncVoiceUi: () => {},
+    showToast: (msg, type) => { toasts.push([msg, type]); },
+    stopAndTranscribeVoice: () => {},
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+    Date,
+    String,
+    Boolean,
+    Promise,
+  };
+  const api = vm.runInNewContext(
+    `${fns}\n({ shouldUseNativeAsr, startNativeVoiceRecording, handleNativeAsrEvent, finalizeNativeVoiceRecording, clearNativeVoiceState })`,
+    ctx
+  );
+
+  // 1. Live mode
+  assert.equal(api.shouldUseNativeAsr(), true);
+  assert.equal(api.startNativeVoiceRecording({ liveMode: true }), true);
+  assert.equal(S.voice.state, 'recording');
+  assert.deepEqual(bridgeCalls[0], ['start', 'sid_native_01', 120]);
+  api.handleNativeAsrEvent({ type: 'result', sessionId: 'sid_native_01', text: '测试本机识别' });
+  assert.equal(inp.value, '前缀测试本机识别');
+  api.handleNativeAsrEvent({ type: 'complete', sessionId: 'sid_native_01', text: '测试本机识别完成' });
+  assert.equal(inp.value, '前缀测试本机识别完成');
+  assert.equal(S.voice.state, 'idle');
+  assert.equal(S.voice.nativeActive, false);
+
+  // 2. Hold mode -> switches mobile mode to text and inserts on complete
+  assert.equal(api.startNativeVoiceRecording({ holdMode: true }), true);
+  api.handleNativeAsrEvent({ type: 'result', sessionId: 'sid_native_01', text: '按住说话内容' });
+  assert.equal(inserted.length, 0);
+  api.handleNativeAsrEvent({ type: 'complete', sessionId: 'sid_native_01', text: '按住说话内容' });
+  assert.equal(mobileMode, 'text');
+  assert.deepEqual(inserted, ['按住说话内容']);
+  assert.equal(S.voice.state, 'idle');
+
+  // 3. Error resets cleanly and shows toast
+  assert.equal(api.startNativeVoiceRecording({ liveMode: true }), true);
+  api.handleNativeAsrEvent({ type: 'error', sessionId: 'sid_native_01', message: '权限拒绝' });
+  assert.equal(S.voice.state, 'idle');
+  assert.equal(toasts[toasts.length - 1][0], '权限拒绝');
+
+  // 4. Disabled flag falls back to server ASR
+  fakeBridge.enabled = false;
+  assert.equal(api.shouldUseNativeAsr(), false);
+});
