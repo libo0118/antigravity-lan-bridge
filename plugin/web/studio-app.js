@@ -248,6 +248,9 @@
       anchorPrefix: '',
       anchorSuffix: '',
       lastAppliedValue: '',
+      lastAppliedText: '',
+      textBase: '',
+      applyingLiveText: false,
       stream: null,
       audioCtx: null,
       source: null,
@@ -6252,19 +6255,35 @@
     if (!inp || isReadonly()) return;
     const clean = String(text || '').trim();
     if (!clean) return;
+    if (clean === S.voice.lastAppliedText) return;
     if (inp.value !== S.voice.lastAppliedValue) {
       S.voice.anchorPrefix = inp.value;
       S.voice.anchorSuffix = '';
+      S.voice.textBase = S.voice.lastAppliedText || '';
     }
-    const { value, caret } = smartJoinVoiceText(S.voice.anchorPrefix, clean, S.voice.anchorSuffix);
-    inp.value = value;
-    S.voice.lastAppliedValue = value;
-    try { inp.setSelectionRange(caret, caret); } catch {}
-    autoGrowInput();
-    inp.scrollTop = inp.scrollHeight;
-    saveCurrentDraft();
-    syncComposerState();
-    syncVoiceUi();
+    let visible = clean;
+    if (S.voice.textBase && clean.startsWith(S.voice.textBase)) {
+      visible = clean.slice(S.voice.textBase.length).trim();
+    }
+    if (!visible) {
+      S.voice.lastAppliedText = clean;
+      return;
+    }
+    const { value, caret } = smartJoinVoiceText(S.voice.anchorPrefix, visible, S.voice.anchorSuffix);
+    S.voice.applyingLiveText = true;
+    try {
+      inp.value = value;
+      S.voice.lastAppliedValue = value;
+      S.voice.lastAppliedText = clean;
+      try { inp.setSelectionRange(caret, caret); } catch {}
+      autoGrowInput();
+      inp.scrollTop = inp.scrollHeight;
+      saveCurrentDraft();
+      syncComposerState();
+      syncVoiceUi();
+    } finally {
+      S.voice.applyingLiveText = false;
+    }
   }
 
   function pushVoiceStreamDelta(gen) {
@@ -6479,6 +6498,8 @@
       } else if (!isLive || S.voice.lastAppliedValue === `${S.voice.anchorPrefix}${S.voice.anchorSuffix}`) {
         showToast('未识别到有效语音', 'info', 2200);
       }
+      S.voice.lastAppliedText = '';
+      S.voice.textBase = '';
       syncVoiceUi();
       autoGrowInput();
       return;
@@ -6494,6 +6515,8 @@
       S.voice.holdCancel = false;
       S.voice.holdFinishing = false;
       S.voice.state = 'idle';
+      S.voice.lastAppliedText = '';
+      S.voice.textBase = '';
       showToast(String(detail.message || '本机语音识别失败'), 'error', 3600);
       syncVoiceUi();
       autoGrowInput();
@@ -6510,6 +6533,8 @@
       S.voice.holdCancel = false;
       S.voice.holdFinishing = false;
       S.voice.state = 'idle';
+      S.voice.lastAppliedText = '';
+      S.voice.textBase = '';
       syncVoiceUi();
       autoGrowInput();
     }
@@ -6538,6 +6563,8 @@
     S.voice.anchorPrefix = curVal.slice(0, selStart);
     S.voice.anchorSuffix = curVal.slice(selEnd);
     S.voice.lastAppliedValue = curVal;
+    S.voice.lastAppliedText = '';
+    S.voice.textBase = '';
     S.voice.startedAt = Date.now();
     S.voice.state = 'recording';
     S.voice.tickTimer = setInterval(() => {
@@ -6691,6 +6718,8 @@
     S.voice.streamTimer = null;
     S.voice.holdFinishing = false;
     S.voice.liveMode = false;
+    S.voice.lastAppliedText = '';
+    S.voice.textBase = '';
     S.voice.streamSessionId = '';
     S.voice.streamSeq = 0;
     S.voice.streamPendingChunks = [];
@@ -6812,6 +6841,8 @@
       S.voice.anchorPrefix = curVal.slice(0, selStart);
       S.voice.anchorSuffix = curVal.slice(selEnd);
       S.voice.lastAppliedValue = curVal;
+      S.voice.lastAppliedText = '';
+      S.voice.textBase = '';
       S.voice.sampleRate = audioCtx.sampleRate || 48000;
       S.voice.startedAt = Date.now();
       S.voice.state = 'recording';
@@ -7072,6 +7103,8 @@
         S.voice.liveMode = false;
         S.voice.streamSessionId = '';
         S.voice.state = 'idle';
+        S.voice.lastAppliedText = '';
+        S.voice.textBase = '';
         syncVoiceUi();
         autoGrowInput();
       }
@@ -9018,6 +9051,9 @@
     const inp = $('composer-input');
     if (inp) {
       inp.addEventListener('input', () => {
+        if (!S.voice.applyingLiveText && S.voice.state === 'recording' && S.voice.liveMode) {
+          cancelVoiceRecording({ silent: true });
+        }
         autoGrowInput();
         saveCurrentDraft();
         syncComposerState();
@@ -9035,6 +9071,11 @@
         const keep = rel && typeof rel.closest === 'function'
           && Boolean(rel.closest('#btn-voice, #btn-send'));
         if (!keep) interruptLiveVoiceRecording();
+      });
+      inp.addEventListener('compositionstart', () => {
+        if (S.voice.state === 'recording' && S.voice.liveMode) {
+          cancelVoiceRecording({ silent: true });
+        }
       });
       inp.addEventListener('compositionend', () => {
         updateSlashMenuFromInput();

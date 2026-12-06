@@ -759,3 +759,104 @@ test('语音引擎切换 UI 与豆包/本机路由契约: HTML/CSS/JS 关键节�
   assert.equal(subEl.textContent, '本机（鸿蒙）');
   assert.ok(uiSyncCount >= 1);
 });
+
+test('豆包实时识别防重、增量切分与手写打断: 覆盖 lastAppliedText、textBase 与 input/compositionstart 停麦', () => {
+  const joinSrc = extractFunctionSource(appJs, 'smartJoinVoiceText');
+  const applySrc = extractFunctionSource(appJs, 'applyLiveVoiceText');
+  const bindSrc = extractFunctionSource(appJs, 'bindComposerAndInspectorEvents');
+
+  assert.match(bindSrc, /!S\.voice\.applyingLiveText\s*&&\s*S\.voice\.state === 'recording'\s*&&\s*S\.voice\.liveMode[\s\S]*?cancelVoiceRecording\(\{\s*silent:\s*true\s*\}\)/);
+  assert.match(bindSrc, /addEventListener\('compositionstart'[\s\S]*?S\.voice\.state === 'recording'\s*&&\s*S\.voice\.liveMode[\s\S]*?cancelVoiceRecording\(\{\s*silent:\s*true\s*\}\)/);
+
+  const inp = {
+    value: '前缀',
+    scrollHeight: 60,
+    scrollTop: 0,
+    caret: 2,
+    setSelectionRange(a, b) { this.caret = b; },
+  };
+  const S = {
+    voice: {
+      state: 'recording',
+      liveMode: true,
+      anchorPrefix: '前缀',
+      anchorSuffix: '',
+      lastAppliedValue: '前缀',
+      lastAppliedText: '',
+      textBase: '',
+      applyingLiveText: false,
+    },
+  };
+  let wasApplyingDuringSync = null;
+  const ctx = {
+    S,
+    $: id => (id === 'composer-input' ? inp : null),
+    isReadonly: () => false,
+    autoGrowInput: () => {},
+    saveCurrentDraft: () => {},
+    syncComposerState: () => { wasApplyingDuringSync = S.voice.applyingLiveText; },
+    syncVoiceUi: () => {},
+  };
+  const applyLiveVoiceText = vm.runInNewContext(`${joinSrc}\n(${applySrc})`, ctx);
+
+  // 1. 首次写入实时识别结果
+  applyLiveVoiceText('今天天气');
+  assert.equal(inp.value, '前缀今天天气');
+  assert.equal(S.voice.lastAppliedText, '今天天气');
+  assert.equal(wasApplyingDuringSync, true);
+  assert.equal(S.voice.applyingLiveText, false);
+
+  // 2. 用户修改输入框后，相同识别文本重复回调绝不重复追加
+  inp.value = '前缀手动改写';
+  applyLiveVoiceText('今天天气');
+  assert.equal(inp.value, '前缀手动改写');
+
+  // 3. 用户编辑后产生包含旧前缀的增量文本，仅追加增量部分（不重复旧前缀）
+  applyLiveVoiceText('今天天气真不错');
+  assert.equal(inp.value, '前缀手动改写真不错');
+  assert.equal(S.voice.textBase, '今天天气');
+  assert.equal(S.voice.lastAppliedText, '今天天气真不错');
+
+  // 4. 在沙箱中验证 bindComposerAndInspectorEvents 的 input / compositionstart 自动静默停麦
+  const listeners = new Map();
+  const cancelCalls = [];
+  const fakeInp = {
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+  };
+  const bindCtx = {
+    S: {
+      voice: { state: 'recording', liveMode: true, applyingLiveText: false },
+      slashMenu: { open: false, items: [] },
+    },
+    $: id => (id === 'composer-input' ? fakeInp : null),
+    window: { addEventListener: () => {} },
+    document: { addEventListener: () => {}, querySelector: () => null },
+    autoGrowInput: () => {},
+    saveCurrentDraft: () => {},
+    syncComposerState: () => {},
+    updateSlashMenuFromInput: () => {},
+    handleVisibilityStateChange: () => {},
+    cancelVoiceRecording: opts => { cancelCalls.push({ silent: Boolean(opts && opts.silent) }); bindCtx.S.voice.state = 'idle'; bindCtx.S.voice.liveMode = false; },
+  };
+  const bindFn = vm.runInNewContext(`(${bindSrc})`, bindCtx);
+  bindFn();
+
+  // applyingLiveText=true 时触发 input 不应取消录音
+  bindCtx.S.voice.applyingLiveText = true;
+  for (const fn of listeners.get('input') || []) fn();
+  assert.equal(cancelCalls.length, 0);
+
+  // 手动输入触发 input 立即静默取消录制
+  bindCtx.S.voice.applyingLiveText = false;
+  for (const fn of listeners.get('input') || []) fn();
+  assert.deepEqual(cancelCalls, [{ silent: true }]);
+
+  // 恢复录制态，触发 compositionstart 立即静默取消录制
+  bindCtx.S.voice.state = 'recording';
+  bindCtx.S.voice.liveMode = true;
+  for (const fn of listeners.get('compositionstart') || []) fn();
+  assert.deepEqual(cancelCalls, [{ silent: true }, { silent: true }]);
+});
