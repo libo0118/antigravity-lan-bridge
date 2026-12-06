@@ -115,6 +115,51 @@
     return /^(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(pathExt(p));
   }
 
+  function isMarkdownPath(p) {
+    return /^(md|markdown|mdx|mdown|mkd)$/i.test(pathExt(p));
+  }
+
+  function isHtmlPath(p) {
+    return /^(html?|xhtml)$/i.test(pathExt(p));
+  }
+
+  function getPreviewableKind(pathOrName, mime) {
+    const m = String(mime || '').trim().toLowerCase();
+    if (isMarkdownPath(pathOrName) || /^text\/(?:x-)?markdown\b/.test(m)) return 'markdown';
+    if (isHtmlPath(pathOrName) || /^(?:text\/html|application\/xhtml\+xml)\b/.test(m)) return 'html';
+    return '';
+  }
+
+  function resolveRelativeDocPath(href, docDir) {
+    const raw = String(href || '').trim();
+    if (!raw || !docDir) return '';
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(raw)) return '';
+    const isWin = /^[A-Za-z]:[\\/]/.test(docDir);
+    const normBase = String(docDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    let prefix = '';
+    let restBase = normBase;
+    if (isWin) {
+      prefix = normBase.slice(0, 2);
+      restBase = normBase.slice(2);
+    } else if (normBase.startsWith('/')) {
+      prefix = '/';
+      restBase = normBase.slice(1);
+    }
+    const cleanHref = raw.split('?')[0].replace(/\\/g, '/');
+    const parts = (restBase ? restBase.split('/') : []).concat(cleanHref.split('/'));
+    const out = [];
+    for (const seg of parts) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (out.length > 0) out.pop();
+        continue;
+      }
+      out.push(seg);
+    }
+    const joined = isWin ? (prefix + '/' + out.join('/')) : (prefix + out.join('/'));
+    return joined;
+  }
+
   function lookupResolved(map, rawPath) {
     if (!map || !rawPath) return null;
     if (map instanceof Map) {
@@ -445,6 +490,7 @@
     if (/^file:\/\//i.test(h)) return true;
     if (/^[A-Za-z]:[\\/]/.test(h)) return true;
     if (/^\//.test(h) && !/^\/(api|media|assets)\//i.test(h)) return true;
+    if (opts && opts.docDir && !/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(h)) return true;
     return false;
   }
 
@@ -461,7 +507,11 @@
     const hashIdx = href.indexOf('#');
     const rawNoHash = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
     const lineAnchor = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
-    const cleanPath = stripFileUri(rawNoHash);
+    const docDir = opts && opts.docDir ? String(opts.docDir) : '';
+    const isAbsLocal = /^file:\/\//i.test(rawNoHash) || /^[A-Za-z]:[\\/]/.test(rawNoHash) || /^\//.test(rawNoHash);
+    const cleanPath = (!isAbsLocal && docDir)
+      ? (resolveRelativeDocPath(rawNoHash, docDir) || stripFileUri(rawNoHash))
+      : stripFileUri(rawNoHash);
     const name = label || pathBasename(cleanPath) || cleanPath;
     const ext = pathExt(cleanPath);
     const resolved = lookupResolved(opts && opts.resolvedFiles, cleanPath) || lookupResolved(opts && opts.resolvedFiles, rawNoHash);
@@ -485,10 +535,19 @@
     }
 
     const lineTag = lineAnchor ? '<span class="file-chip-line">#' + escapeHtml(lineAnchor) + '</span>' : '';
+    const lineAttr = lineAnchor ? ' data-line-anchor="' + escapeHtml(lineAnchor) + '"' : '';
     const extTag = ext ? '<span class="ext-badge" data-ext="' + escapeHtml(ext) + '">' + escapeHtml(ext.slice(0, 4)) + '</span>' : '';
+    const previewKind = getPreviewableKind((resolved && resolved.file && resolved.file.name) || cleanPath, resolved && resolved.file && resolved.file.mime);
     if (resolved && resolved.ok && resolved.file && resolved.file.downloadUrl) {
       const dlUrl = escapeHtml(prefixApiUrl(resolved.file.downloadUrl, basePath));
       const dlName = escapeHtml(resolved.file.name || name);
+      if (previewKind) {
+        const sizeAttr = resolved.file.size != null ? ' data-file-size="' + escapeHtml(String(resolved.file.size)) + '"' : '';
+        const pvUrl = resolved.file.previewUrl ? escapeHtml(prefixApiUrl(resolved.file.previewUrl, basePath)) : '';
+        const pvAttr = pvUrl ? ' data-preview-url="' + pvUrl + '"' : '';
+        return '<a class="file-chip is-resolved is-previewable" href="' + (pvUrl || dlUrl) + '" data-preview-kind="' + escapeHtml(previewKind) + '" data-file-url="' + dlUrl + '"' + pvAttr + ' data-file-name="' + dlName + '"' + sizeAttr + lineAttr + ' data-resolve-path="' + escapeHtml(cleanPath) + '" title="点击在线预览：' + escapeHtml(cleanPath) + '">' +
+          extTag + '<span>' + escapeHtml(name) + '</span>' + lineTag + '</a>';
+      }
       return '<a class="file-chip" href="' + dlUrl + '" target="_blank" rel="noopener noreferrer" download="' + dlName + '" data-resolve-path="' + escapeHtml(cleanPath) + '" title="' + escapeHtml(cleanPath) + '">' +
         extTag + '<span>' + escapeHtml(name) + '</span>' + lineTag + '</a>';
     }
@@ -497,7 +556,8 @@
       return '<span class="file-chip is-missing" data-resolve-path="' + escapeHtml(cleanPath) + '" title="' + reason + '">' +
         extTag + '<span>' + escapeHtml(name) + '</span>' + lineTag + '</span>';
     }
-    return '<span class="file-chip" data-resolve-path="' + escapeHtml(cleanPath) + '" title="' + escapeHtml(cleanPath) + '">' +
+    const previewAttr = previewKind ? ' data-preview-kind="' + escapeHtml(previewKind) + '"' : '';
+    return '<span class="file-chip' + (previewKind ? ' is-previewable' : '') + '"' + previewAttr + lineAttr + ' data-resolve-path="' + escapeHtml(cleanPath) + '" title="' + escapeHtml(cleanPath) + '">' +
       extTag + '<span>' + escapeHtml(name) + '</span>' + lineTag + '</span>';
   }
 
@@ -3873,6 +3933,11 @@
     copyText,
     showToast,
     highlightCode,
+    isMarkdownPath,
+    isHtmlPath,
+    getPreviewableKind,
+    resolveRelativeDocPath,
+    wireMarkdownInteractions,
     renderInline,
     renderMarkdown,
     renderTurn,

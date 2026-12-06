@@ -2126,6 +2126,18 @@
       handleOpenLightbox([{ url: dlUrl, fullUrl: dlUrl, name }], 0);
       return;
     }
+    const previewKind = SR().getPreviewableKind ? SR().getPreviewableKind(name || cleanPath, f.mime) : '';
+    if (previewKind) {
+      openDocumentPreviewModal({
+        path: cleanPath,
+        url: dlUrl,
+        previewUrl: f.previewUrl ? apiUrl(f.previewUrl) : '',
+        name,
+        size: f.size,
+        kind: previewKind,
+      });
+      return;
+    }
     const a = document.createElement('a');
     a.href = dlUrl;
     a.target = '_blank';
@@ -4016,6 +4028,37 @@
       }
 
       const sizeTxt = f.size ? ` (${formatBytes(f.size)})` : '';
+      const previewKind = SR().getPreviewableKind ? SR().getPreviewableKind(f.name || rawPath, f.mime) : '';
+      const lineAnchor = el.dataset.lineAnchor || '';
+      if (previewKind && downloadUrl) {
+        const previewUrl = f.previewUrl ? apiUrl(f.previewUrl) : '';
+        const applyPreviewAttrs = (node) => {
+          node.href = previewUrl || downloadUrl;
+          node.removeAttribute('target');
+          node.removeAttribute('download');
+          node.removeAttribute('rel');
+          node.dataset.resolvePath = rawPath;
+          node.dataset.resolvedSig = sig;
+          node.dataset.previewKind = previewKind;
+          node.dataset.fileUrl = downloadUrl;
+          if (previewUrl) node.dataset.previewUrl = previewUrl;
+          node.dataset.fileName = f.name || fallbackName;
+          if (f.size != null) node.dataset.fileSize = String(f.size);
+          if (lineAnchor) node.dataset.lineAnchor = lineAnchor;
+          node.title = `点击在线预览：${f.name || fallbackName}${sizeTxt}`;
+          node.classList.add('is-resolved', 'is-previewable');
+        };
+        if (el.tagName === 'A') {
+          applyPreviewAttrs(el);
+        } else {
+          const a = document.createElement('a');
+          a.className = 'file-chip is-resolved is-previewable';
+          a.innerHTML = el.innerHTML || esc(f.name || fallbackName);
+          applyPreviewAttrs(a);
+          el.replaceWith(a);
+        }
+        return;
+      }
       if (el.tagName === 'A') {
         el.href = downloadUrl || '#';
         el.target = '_blank';
@@ -5254,6 +5297,491 @@
     root.appendChild(backdrop);
     S.modalCloseFn = closeModal;
     return backdrop;
+  }
+
+  const MAX_DOC_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+  function buildForceDownloadUrl(rawUrl) {
+    const u = String(rawUrl || '').trim();
+    if (!u) return '#';
+    const hashIdx = u.indexOf('#');
+    const main = hashIdx >= 0 ? u.slice(0, hashIdx) : u;
+    const hash = hashIdx >= 0 ? u.slice(hashIdx) : '';
+    if (/(?:^|[?&])download=(?:1|true)(?:&|$)/i.test(main)) return u;
+    return `${main}${main.includes('?') ? '&' : '?'}download=1${hash}`;
+  }
+
+  function deriveHtmlPreviewUrl(fileUrl, fileName) {
+    const u = String(fileUrl || '').trim();
+    if (!u) return '';
+    const m = /^(.*\/api\/sessions\/[^/]+)\/files\/([0-9a-f]{64})(?:[?#].*)?$/i.exec(u);
+    if (!m) return '';
+    const baseName = String(fileName || 'index.html').split(/[\\/]/).pop() || 'index.html';
+    return `${m[1]}/preview/${m[2]}/${encodeURIComponent(baseName)}`;
+  }
+
+  function extractDocDir(rawPath) {
+    const clean = stripLocalFileUri(rawPath || '').replace(/[?#].*$/, '').replace(/[\\/]+$/, '');
+    if (!clean) return '';
+    const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+    return idx > 0 ? clean.slice(0, idx) : '';
+  }
+
+  function splitMarkdownFrontmatter(raw) {
+    const text = String(raw == null ? '' : raw).replace(/\r\n?/g, '\n');
+    if (!text.startsWith('---\n')) return { frontmatter: '', body: text };
+    const lines = text.split('\n');
+    const maxEnd = Math.min(lines.length - 1, 45);
+    let endIdx = -1;
+    for (let i = 1; i <= maxEnd; i++) {
+      if (/^---\s*$/.test(lines[i])) {
+        endIdx = i;
+        break;
+      }
+    }
+    if (endIdx <= 1) return { frontmatter: '', body: text };
+    const fmLines = lines.slice(1, endIdx);
+    const hasKeyVal = fmLines.some(l => /^[A-Za-z0-9_.-]+\s*:/.test(l.trim()));
+    if (!hasKeyVal) return { frontmatter: '', body: text };
+    return {
+      frontmatter: fmLines.join('\n').trim(),
+      body: lines.slice(endIdx + 1).join('\n').replace(/^\n+/, ''),
+    };
+  }
+
+  function parseLineRangeAnchor(anchor) {
+    const m = /^L?(\d+)(?:-L?(\d+))?$/i.exec(String(anchor || '').trim());
+    if (!m) return null;
+    const start = parseInt(m[1], 10);
+    const end = m[2] ? parseInt(m[2], 10) : start;
+    if (!Number.isFinite(start) || start <= 0) return null;
+    return { start, end: Number.isFinite(end) && end >= start ? end : start };
+  }
+
+  function renderDocSourceHtml(rawText, kind, lineRange) {
+    const lines = String(rawText == null ? '' : rawText).replace(/\r\n?/g, '\n').split('\n');
+    const lang = kind === 'html' ? 'html' : 'markdown';
+    const hl = SR().highlightCode;
+    const rows = lines.map((line, idx) => {
+      const ln = idx + 1;
+      const isHl = Boolean(lineRange && ln >= lineRange.start && ln <= lineRange.end);
+      const codeHtml = hl ? hl(line, lang) : esc(line);
+      return `<tr class="doc-src-row${isHl ? ' is-hl' : ''}" data-ln="${ln}"><td class="doc-src-ln">${ln}</td><td class="doc-src-code">${codeHtml || '&nbsp;'}</td></tr>`;
+    }).join('');
+    return `<div class="doc-preview-source"><table class="doc-src-table"><tbody>${rows}</tbody></table></div>`;
+  }
+
+  async function resolveFileEntryForPreview(cleanPath) {
+    const p = stripLocalFileUri(cleanPath);
+    if (!p) return null;
+    const cached = S.resolvedFiles.get(p);
+    if (cached && cached.ok && cached.file && cached.file.downloadUrl) return cached;
+    const tid = S.threadId || S.swarmConvId || '';
+    if (!tid || !S.authed) return cached || null;
+    const res = await apiFetch(withBase('/api/v2/files/resolve'), { threadId: tid, paths: [p] });
+    const map = (res && res.results) || {};
+    const entry = map[p] || Object.values(map)[0] || null;
+    if (entry) S.resolvedFiles.set(p, entry);
+    return entry;
+  }
+
+  function openDocumentPreviewModal(initialTarget) {
+    if (!initialTarget) return null;
+    const history = [initialTarget];
+    let curIdx = 0;
+    let mode = 'rendered';
+    let rawText = '';
+    let loadSeq = 0;
+    let loadedOk = false;
+    let rawLoaded = false;
+    let livePreviewUrl = '';
+    let isFullscreen = false;
+
+    const modal = document.createElement('div');
+    modal.className = 'doc-preview-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    const icons = SR().icons || {};
+    const closeSvg = icons.close || '&times;';
+
+    modal.innerHTML =
+      '<div class="doc-preview-head">' +
+        '<div class="doc-preview-meta">' +
+          '<button type="button" class="mini-btn doc-preview-back" data-doc-act="back" hidden>← 返回</button>' +
+          '<span class="doc-preview-badge" data-doc-badge>MD</span>' +
+          '<div class="doc-preview-title-box">' +
+            '<div class="doc-preview-title-row">' +
+              '<span class="doc-preview-title" data-doc-title>文档预览</span>' +
+              '<span class="doc-preview-size" data-doc-size hidden></span>' +
+            '</div>' +
+            '<div class="doc-preview-sub" data-doc-path hidden></div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="doc-preview-actions">' +
+          '<div class="doc-preview-seg" role="tablist" aria-label="预览视图">' +
+            '<button type="button" class="doc-preview-seg-btn is-active" role="tab" aria-selected="true" data-doc-mode="rendered">渲染</button>' +
+            '<button type="button" class="doc-preview-seg-btn" role="tab" aria-selected="false" data-doc-mode="source">源码</button>' +
+          '</div>' +
+          '<button type="button" class="mini-btn" data-doc-act="reload" title="重新加载最新内容">刷新</button>' +
+          '<button type="button" class="mini-btn" data-doc-act="copy-link" hidden title="复制在线预览链接">链接</button>' +
+          '<button type="button" class="mini-btn" data-doc-act="copy">复制</button>' +
+          '<button type="button" class="mini-btn" data-doc-act="fullscreen">全屏</button>' +
+          '<a class="mini-btn doc-preview-dl" data-doc-dl href="#" download>下载</a>' +
+          '<button type="button" class="icon-btn" data-close-modal="1" aria-label="关闭">' + closeSvg + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="doc-preview-body" data-doc-body></div>';
+
+    const backBtn = modal.querySelector('[data-doc-act="back"]');
+    const badgeEl = modal.querySelector('[data-doc-badge]');
+    const titleEl = modal.querySelector('[data-doc-title]');
+    const sizeEl = modal.querySelector('[data-doc-size]');
+    const pathEl = modal.querySelector('[data-doc-path]');
+    const reloadBtn = modal.querySelector('[data-doc-act="reload"]');
+    const copyLinkBtn = modal.querySelector('[data-doc-act="copy-link"]');
+    const copyBtn = modal.querySelector('[data-doc-act="copy"]');
+    const fsBtn = modal.querySelector('[data-doc-act="fullscreen"]');
+    const dlLink = modal.querySelector('[data-doc-dl]');
+    const bodyEl = modal.querySelector('[data-doc-body]');
+    const modeBtns = Array.from(modal.querySelectorAll('[data-doc-mode]'));
+
+    const updateModeButtons = () => {
+      modeBtns.forEach(btn => {
+        const active = btn.dataset.docMode === mode;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+    };
+
+    const ensureRawText = async (seq) => {
+      if (rawLoaded) return true;
+      const cur = history[curIdx];
+      if (!cur || !cur.url) return false;
+      if (cur.size != null && cur.size > MAX_DOC_PREVIEW_BYTES) {
+        return false;
+      }
+      const resp = await fetch(cur.url, { credentials: 'same-origin', cache: 'no-cache' });
+      if (seq !== loadSeq) return false;
+      if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`);
+      rawText = await resp.text();
+      if (seq !== loadSeq) return false;
+      rawLoaded = true;
+      if (cur.size == null) {
+        const byteLen = new Blob([rawText]).size;
+        cur.size = byteLen;
+        sizeEl.textContent = formatBytes(byteLen);
+        sizeEl.hidden = false;
+      }
+      return true;
+    };
+
+    const renderContent = async () => {
+      const cur = history[curIdx];
+      if (!cur || !loadedOk) return;
+      const seq = loadSeq;
+      bodyEl.scrollTop = 0;
+      bodyEl.classList.toggle('is-iframe-mode', mode === 'rendered' && cur.kind === 'html');
+      if (mode === 'source') {
+        if (!rawLoaded) {
+          bodyEl.innerHTML = '<div class="doc-preview-state">正在读取源码…</div>';
+          try {
+            const ok = await ensureRawText(seq);
+            if (!ok) {
+              if (seq === loadSeq) {
+                const forceDlUrl = buildForceDownloadUrl(cur.url);
+                bodyEl.innerHTML =
+                  `<div class="doc-preview-state">` +
+                    `<p>该文件较大，超出源码查看上限（2 MB），请直接下载查看。</p>` +
+                    `<a class="btn-primary" href="${esc(forceDlUrl)}" download="${esc(cur.name || 'document')}">下载文件</a>` +
+                  `</div>`;
+              }
+              return;
+            }
+          } catch (err) {
+            if (seq === loadSeq) {
+              bodyEl.innerHTML = `<div class="doc-preview-state is-error">${esc((err && err.message) || '读取源码失败')}</div>`;
+            }
+            return;
+          }
+        }
+        const lineRange = parseLineRangeAnchor(cur.lineAnchor);
+        bodyEl.innerHTML = renderDocSourceHtml(rawText, cur.kind, lineRange);
+        if (lineRange) {
+          const firstHl = bodyEl.querySelector('.doc-src-row.is-hl');
+          if (firstHl && typeof firstHl.scrollIntoView === 'function') {
+            requestAnimationFrame(() => firstHl.scrollIntoView({ block: 'center' }));
+          }
+        }
+        return;
+      }
+      if (cur.kind === 'html') {
+        const wrap = document.createElement('div');
+        wrap.className = 'doc-preview-iframe-wrap';
+        const iframe = document.createElement('iframe');
+        iframe.className = 'doc-preview-iframe';
+        iframe.title = cur.name || 'HTML 在线预览';
+        if (livePreviewUrl) {
+          iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads');
+          iframe.setAttribute('referrerpolicy', 'same-origin');
+          iframe.src = livePreviewUrl;
+        } else {
+          iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals');
+          iframe.setAttribute('referrerpolicy', 'no-referrer');
+          iframe.srcdoc = rawText;
+        }
+        wrap.appendChild(iframe);
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(wrap);
+        return;
+      }
+      const { frontmatter, body } = splitMarkdownFrontmatter(rawText);
+      const docDir = extractDocDir(cur.path);
+      const mdWrap = document.createElement('div');
+      mdWrap.className = 'md-body doc-preview-md';
+      let html = '';
+      if (frontmatter) {
+        html += `<details class="md-frontmatter"><summary>文档属性 (Frontmatter)</summary><pre>${esc(frontmatter)}</pre></details>`;
+      }
+      html += SR().renderMarkdown
+        ? SR().renderMarkdown(body, { resolvedFiles: S.resolvedFiles, basePath: BASE, docDir })
+        : `<pre>${esc(rawText)}</pre>`;
+      mdWrap.innerHTML = html;
+      bodyEl.innerHTML = '';
+      bodyEl.appendChild(mdWrap);
+      if (SR().wireMarkdownInteractions) {
+        SR().wireMarkdownInteractions(mdWrap, { onOpenLightbox: handleOpenLightbox });
+      }
+      collectAndResolveFiles(mdWrap);
+    };
+
+    const loadCurrent = async () => {
+      const seq = ++loadSeq;
+      loadedOk = false;
+      rawLoaded = false;
+      rawText = '';
+      livePreviewUrl = '';
+      const cur = history[curIdx];
+      if (!cur) return;
+      backBtn.hidden = curIdx <= 0;
+      const isHtml = cur.kind === 'html';
+      badgeEl.textContent = isHtml ? 'HTML' : 'MD';
+      badgeEl.dataset.kind = isHtml ? 'html' : 'markdown';
+      titleEl.textContent = cur.name || (cur.path ? cur.path.split(/[\\/]/).pop() : '文档预览');
+      titleEl.title = cur.path || cur.name || '';
+      if (cur.size != null && cur.size !== '' && Number.isFinite(Number(cur.size))) {
+        sizeEl.textContent = formatBytes(Number(cur.size));
+        sizeEl.hidden = false;
+      } else {
+        sizeEl.hidden = true;
+      }
+      if (cur.path) {
+        pathEl.textContent = cur.path;
+        pathEl.title = cur.path;
+        pathEl.hidden = false;
+      } else {
+        pathEl.hidden = true;
+      }
+      copyLinkBtn.hidden = !isHtml;
+      updateModeButtons();
+      bodyEl.classList.remove('is-iframe-mode');
+      bodyEl.innerHTML = '<div class="doc-preview-state">正在加载文档…</div>';
+
+      let fileUrl = cur.url || '';
+      let previewUrl = cur.previewUrl || '';
+      let fileName = cur.name || '';
+      let fileSize = cur.size != null && cur.size !== '' ? Number(cur.size) : null;
+      if (!fileUrl && cur.path) {
+        try {
+          const entry = await resolveFileEntryForPreview(cur.path);
+          if (seq !== loadSeq) return;
+          if (!entry || !entry.ok || !entry.file || !entry.file.downloadUrl) {
+            const reason = (entry && entry.unavailableReason) || '文件不存在或不在允许访问的目录内';
+            bodyEl.innerHTML = `<div class="doc-preview-state is-error">${esc(reason)}</div>`;
+            dlLink.href = '#';
+            dlLink.classList.add('is-disabled');
+            return;
+          }
+          fileUrl = apiUrl(entry.file.downloadUrl);
+          previewUrl = entry.file.previewUrl ? apiUrl(entry.file.previewUrl) : '';
+          fileName = fileName || entry.file.name || cur.path.split(/[\\/]/).pop() || '文档';
+          if (entry.file.size != null) fileSize = Number(entry.file.size);
+          cur.url = fileUrl;
+          cur.previewUrl = previewUrl;
+          cur.name = fileName;
+          cur.size = fileSize;
+          if (!cur.kind && SR().getPreviewableKind) {
+            cur.kind = SR().getPreviewableKind(fileName || cur.path, entry.file.mime) || 'markdown';
+          }
+          titleEl.textContent = fileName;
+          if (fileSize != null && Number.isFinite(fileSize)) {
+            sizeEl.textContent = formatBytes(fileSize);
+            sizeEl.hidden = false;
+          }
+        } catch (err) {
+          if (seq !== loadSeq) return;
+          bodyEl.innerHTML = `<div class="doc-preview-state is-error">${esc((err && err.message) || '解析文件失败')}</div>`;
+          return;
+        }
+      }
+
+      const forceDlUrl = buildForceDownloadUrl(fileUrl);
+      dlLink.href = forceDlUrl;
+      dlLink.download = fileName || 'document';
+      dlLink.classList.remove('is-disabled');
+
+      if (cur.kind === 'html') {
+        livePreviewUrl = previewUrl || deriveHtmlPreviewUrl(fileUrl, fileName);
+        copyLinkBtn.hidden = !livePreviewUrl;
+        if (livePreviewUrl) {
+          loadedOk = true;
+          renderContent();
+          return;
+        }
+      }
+
+      if (fileSize != null && fileSize > MAX_DOC_PREVIEW_BYTES) {
+        bodyEl.innerHTML =
+          `<div class="doc-preview-state">` +
+            `<p>该文件较大（${esc(formatBytes(fileSize))}），超出在线渲染上限（2 MB），请直接下载查看。</p>` +
+            `<a class="btn-primary" href="${esc(forceDlUrl)}" download="${esc(fileName || 'document')}">下载文件</a>` +
+          `</div>`;
+        return;
+      }
+
+      try {
+        const ok = await ensureRawText(seq);
+        if (!ok) return;
+        loadedOk = true;
+        renderContent();
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        bodyEl.innerHTML =
+          `<div class="doc-preview-state is-error">` +
+            `<p>${esc((err && err.message) || '读取文档内容失败')}</p>` +
+            `<a class="mini-btn" href="${esc(forceDlUrl)}" download="${esc(fileName || 'document')}">改为下载文件</a>` +
+          `</div>`;
+      }
+    };
+
+    modal._navigatePreviewDoc = (nextTarget) => {
+      if (!nextTarget) return;
+      history.splice(curIdx + 1);
+      history.push(nextTarget);
+      curIdx = history.length - 1;
+      mode = 'rendered';
+      loadCurrent();
+    };
+
+    backBtn.addEventListener('click', () => {
+      if (curIdx <= 0) return;
+      curIdx -= 1;
+      mode = 'rendered';
+      loadCurrent();
+    });
+
+    reloadBtn.addEventListener('click', () => {
+      const cur = history[curIdx];
+      if (!cur) return;
+      if (mode === 'rendered' && cur.kind === 'html' && livePreviewUrl) {
+        const iframe = bodyEl.querySelector('.doc-preview-iframe');
+        if (iframe) {
+          try {
+            if (iframe.contentWindow) iframe.contentWindow.location.reload();
+            else iframe.src = livePreviewUrl;
+          } catch {
+            iframe.src = livePreviewUrl;
+          }
+          return;
+        }
+      }
+      loadCurrent();
+    });
+
+    copyLinkBtn.addEventListener('click', () => {
+      if (!livePreviewUrl) return;
+      let absUrl = livePreviewUrl;
+      try { absUrl = new URL(livePreviewUrl, location.href).href; } catch {}
+      const copyFn = SR().copyText;
+      Promise.resolve(copyFn ? copyFn(absUrl) : navigator.clipboard.writeText(absUrl)).then(() => {
+        const orig = copyLinkBtn.textContent;
+        copyLinkBtn.textContent = '已复制';
+        setTimeout(() => { copyLinkBtn.textContent = orig; }, 1400);
+      }).catch(() => showToast('复制链接失败', 'error'));
+    });
+
+    fsBtn.addEventListener('click', () => {
+      isFullscreen = !isFullscreen;
+      modal.classList.toggle('is-fullscreen', isFullscreen);
+      const bd = modal.closest('.modal-backdrop');
+      if (bd) bd.classList.toggle('is-doc-fullscreen', isFullscreen);
+      fsBtn.textContent = isFullscreen ? '还原' : '全屏';
+    });
+
+    modeBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.docMode;
+        if (!next || next === mode) return;
+        mode = next;
+        updateModeButtons();
+        renderContent();
+      });
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      const seq = loadSeq;
+      if (!rawLoaded) {
+        try {
+          const ok = await ensureRawText(seq);
+          if (!ok) {
+            showToast('文档尚未加载完成或超出复制上限', 'warn');
+            return;
+          }
+        } catch {
+          showToast('读取源码失败', 'error');
+          return;
+        }
+      }
+      const copyFn = SR().copyText;
+      Promise.resolve(copyFn ? copyFn(rawText) : navigator.clipboard.writeText(rawText)).then(() => {
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = orig; }, 1400);
+      }).catch(() => showToast('复制失败', 'error'));
+    });
+
+    const backdrop = openModal(modal, { rawDialog: true });
+    loadCurrent();
+    return backdrop;
+  }
+
+  function handlePreviewableFileChipClick(ev) {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return false;
+    const chip = ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('.file-chip') : null;
+    if (!chip || chip.classList.contains('is-missing')) return false;
+    const rawPath = chip.dataset.resolvePath || '';
+    const fileName = chip.dataset.fileName || (rawPath ? rawPath.split(/[\\/]/).pop() : '') || '';
+    const kind = chip.dataset.previewKind || (SR().getPreviewableKind ? SR().getPreviewableKind(fileName || rawPath, '') : '');
+    if (!kind) return false;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const target = {
+      path: rawPath,
+      url: chip.dataset.fileUrl || (chip.tagName === 'A' ? chip.getAttribute('href') || '' : ''),
+      previewUrl: chip.dataset.previewUrl || '',
+      name: fileName || chip.textContent.trim() || '文档',
+      size: chip.dataset.fileSize ? Number(chip.dataset.fileSize) : null,
+      kind,
+      lineAnchor: chip.dataset.lineAnchor || '',
+    };
+    const activeModal = chip.closest('.doc-preview-modal');
+    if (activeModal && typeof activeModal._navigatePreviewDoc === 'function') {
+      activeModal._navigatePreviewDoc(target);
+    } else {
+      openDocumentPreviewModal(target);
+    }
+    return true;
   }
   function effortButtonsHtml(modelId, activeEffort) {
     const meta = findModelMeta(modelId);
@@ -8161,6 +8689,7 @@
       telBd.addEventListener('click', () => closePtPopover());
     }
     document.addEventListener('click', ev => {
+      if (handlePreviewableFileChipClick(ev)) return;
       if (!S.ptPopoverKind) return;
       if (ev.target.closest('#composer-telemetry') || ev.target.closest('#telemetry-popover')) return;
       closePtPopover();

@@ -3834,13 +3834,16 @@ async function resolveFilesBatchV2(cfg, body) {
     const h = rememberFile(abs);
     const meta = fileMeta(abs);
     const isImage = /^image\//i.test(meta.mime);
+    const isHtml = /^\.(?:html?|xhtml)$/i.test(path.extname(abs));
+    const tidSeg = threadId || '_';
     results[key] = {
       ok: true,
       file: {
         name: meta.name,
         size: meta.size,
         mime: meta.mime,
-        downloadUrl: `/api/sessions/${threadId || '_'}/files/${h}`,
+        downloadUrl: `/api/sessions/${tidSeg}/files/${h}`,
+        ...(isHtml ? { previewUrl: `/api/sessions/${tidSeg}/preview/${h}/${encodeURIComponent(meta.name)}` } : {}),
         isImage,
       },
     };
@@ -5231,6 +5234,8 @@ async function handle(req, res, cfg) {
     }
     const fm = /^\/api\/sessions\/([^/]+)\/files\/([0-9a-f]{64})$/i.exec(route);
     if (fm && (req.method === 'GET' || req.method === 'HEAD')) return serveFileRef(res, cfg, fm[1], fm[2]);
+    const pm = /^\/api\/sessions\/([^/]+)\/preview\/([0-9a-f]{64})(?:\/(.*))?$/i.exec(route);
+    if (pm && (req.method === 'GET' || req.method === 'HEAD')) return serveHtmlPreview(res, cfg, pm[1], pm[2], pm[3] || '');
     if (route === '/remote/action' && req.method === 'POST') {
       if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
       let body;
@@ -5449,14 +5454,20 @@ async function respondAsk(cfg, approvalId, answers, opts = {}) {
 // ─── 文件引用解析：Codey 前端点开消息里的文件时会 POST /remote/files/resolve ───
 const FILE_MIME = {
   '.md': 'text/markdown; charset=utf-8', '.markdown': 'text/markdown; charset=utf-8',
+  '.mdx': 'text/markdown; charset=utf-8', '.mdown': 'text/markdown; charset=utf-8', '.mkd': 'text/markdown; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8', '.log': 'text/plain; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.jsonl': 'application/x-ndjson; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.cjs': 'text/javascript; charset=utf-8',
   '.ts': 'text/plain; charset=utf-8', '.py': 'text/plain; charset=utf-8',
-  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.map': 'application/json; charset=utf-8', '.wasm': 'application/wasm',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.eot': 'application/vnd.ms-fontobject',
   '.yml': 'text/plain; charset=utf-8', '.yaml': 'text/plain; charset=utf-8',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.pdf': 'application/pdf',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.bmp': 'image/bmp', '.avif': 'image/avif',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4', '.webm': 'video/webm',
   // 二进制/工程包：反重力桌面里这些也会渲染成可点的文件，手机端同样给下载链接
   '.pkgx': 'application/octet-stream', '.pkg': 'application/octet-stream',
   '.bin': 'application/octet-stream', '.so': 'application/octet-stream',
@@ -5646,33 +5657,37 @@ async function resolveFileReference(cfg, body) {
   // 和大文件也不再说「请在电脑端查看」：手机端点开就是流式下载（支持 Range、断点续传），
   // 与反重力桌面里那个可点文件一视同仁。只有真的读不了时才给 unavailableReason。
   if (!file.size && file.size !== 0) file.unavailableReason = '文件信息不可读';
-  if (threadId) file.downloadUrl = `/api/sessions/${threadId}/files/${h}`;
+  if (threadId) {
+    file.downloadUrl = `/api/sessions/${threadId}/files/${h}`;
+    if (/^\.(?:html?|xhtml)$/i.test(path.extname(abs))) {
+      file.previewUrl = `/api/sessions/${threadId}/preview/${h}/${encodeURIComponent(file.name)}`;
+    }
+  }
   return { status: 'ok', file };
 }
-// 大文件流式下发：支持 Range（手机浏览器断点续传/边下边看），不再把整包读进内存。
-async function serveFileRef(res, cfg, threadId, hash) {
-  const abs = fileStore()[String(hash).toLowerCase()];
-  if (!abs || !fs.existsSync(abs)) return fail(res, 404, '文件不存在或已被移动');
-  let extraCwd = '';
-  if (threadId && threadId !== '_') {
-    try {
-      const hit = (await sessionIndex(cfg)).find(t => t.id === threadId);
-      if (hit && hit.cwd) extraCwd = hit.cwd;
-    } catch {}
-  }
-  if (!sec.isSafeServePath(abs, cfg, collectFileRoots(extraCwd))) {
-    return fail(res, 403, '路径不在允许访问的工作区范围内');
-  }
+function streamDiskFile(res, abs, hashTag, opts = {}) {
   let st;
   try { st = fs.statSync(abs); } catch { return fail(res, 410, '文件已被移动或删除'); }
   if (!st.isFile()) return fail(res, 400, '不是文件');
   const ext = path.extname(abs).toLowerCase();
   const mime = FILE_MIME[ext] || 'application/octet-stream';
-  const inline = /^(text\/|image\/)|^application\/(pdf|json|xml)/.test(mime);
+  let forceDownload = Boolean(opts.forceDownload);
+  if (!forceDownload) {
+    try {
+      const reqUrl = res && res.req && res.req.url;
+      if (reqUrl) {
+        const sp = new URL(reqUrl, 'http://localhost').searchParams;
+        const dl = String(sp.get('download') || '').trim().toLowerCase();
+        forceDownload = dl === '1' || dl === 'true';
+      }
+    } catch {}
+  }
+  const inline = !forceDownload && (Boolean(opts.preferInline) || /^(text\/|image\/|font\/|audio\/|video\/)|^application\/(pdf|json|xml|xhtml\+xml|wasm|javascript)/.test(mime));
   const name = path.basename(abs);
   const reqRange = String((res.req && res.req.headers && res.req.headers.range) || '');
-  const etag = `"${String(hash).toLowerCase().slice(0, 16)}-${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-  const cacheCtrl = 'private, max-age=86400, immutable';
+  const tagBase = String(hashTag || '').toLowerCase().slice(0, 16) || 'file';
+  const etag = `"${tagBase}-${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${forceDownload ? '-dl' : ''}"`;
+  const cacheCtrl = (forceDownload || opts.noImmutable) ? 'private, no-cache' : 'private, max-age=86400, immutable';
   if (!reqRange && etagMatches(res.req && res.req.headers && res.req.headers['if-none-match'], etag)) {
     res.writeHead(304, {
       etag,
@@ -5714,6 +5729,81 @@ async function serveFileRef(res, cfg, threadId, hash) {
   stream.on('error', e => { log(`文件下发失败 ${name}：${e.message}`); try { res.destroy(); } catch {} });
   res.on('close', () => { try { stream.destroy(); } catch {} });
   stream.pipe(res);
+}
+// 大文件流式下发：支持 Range（手机浏览器断点续传/边下边看），不再把整包读进内存。
+async function serveFileRef(res, cfg, threadId, hash) {
+  const abs = fileStore()[String(hash).toLowerCase()];
+  if (!abs || !fs.existsSync(abs)) return fail(res, 404, '文件不存在或已被移动');
+  let extraCwd = '';
+  if (threadId && threadId !== '_') {
+    try {
+      const hit = (await sessionIndex(cfg)).find(t => t.id === threadId);
+      if (hit && hit.cwd) extraCwd = hit.cwd;
+    } catch {}
+  }
+  if (!sec.isSafeServePath(abs, cfg, collectFileRoots(extraCwd))) {
+    return fail(res, 403, '路径不在允许访问的工作区范围内');
+  }
+  return streamDiskFile(res, abs, hash);
+}
+// 目录级 HTML 在线预览静态容器：以 HTML 所在目录为根，按相对路径托管同目录及子目录下的 CSS/JS/图片/字体/JSON 等资源。
+async function serveHtmlPreview(res, cfg, threadId, hash, rawSubPath = '') {
+  const entryAbs = fileStore()[String(hash).toLowerCase()];
+  if (!entryAbs || !fs.existsSync(entryAbs)) return fail(res, 404, '预览文件不存在或已被移动');
+  if (!/^\.(?:html?|xhtml)$/i.test(path.extname(entryAbs))) {
+    return fail(res, 400, '仅支持对 HTML 文件开启在线预览容器');
+  }
+  let extraCwd = '';
+  if (threadId && threadId !== '_') {
+    try {
+      const hit = (await sessionIndex(cfg)).find(t => t.id === threadId);
+      if (hit && hit.cwd) extraCwd = hit.cwd;
+    } catch {}
+  }
+  const safeRoots = collectFileRoots(extraCwd);
+  if (!sec.isSafeServePath(entryAbs, cfg, safeRoots)) {
+    return fail(res, 403, '路径不在允许访问的工作区范围内');
+  }
+  const subRaw = String(rawSubPath || '');
+  if (!subRaw) {
+    const loc = `/api/sessions/${encodeURIComponent(threadId || '_')}/preview/${String(hash).toLowerCase()}/${encodeURIComponent(path.basename(entryAbs))}`;
+    res.writeHead(302, { location: loc, 'cache-control': 'no-store' });
+    return res.end();
+  }
+  const segs = [];
+  for (const part of subRaw.split('/')) {
+    if (!part) continue;
+    let dec;
+    try { dec = decodeURIComponent(part); } catch { return fail(res, 400, '无效的预览资源路径'); }
+    if (!dec || dec.includes('\0') || dec.includes('\\') || dec.includes('/') || dec === '..') {
+      return fail(res, 403, '禁止越出 HTML 预览目录');
+    }
+    if (dec === '.') continue;
+    segs.push(dec);
+  }
+  const baseDir = path.dirname(entryAbs);
+  let realBase;
+  try { realBase = fs.realpathSync(baseDir); } catch { return fail(res, 404, '预览目录不存在'); }
+  const candidate = segs.length > 0 ? path.resolve(realBase, ...segs) : entryAbs;
+  let target = candidate;
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+      const idx = path.join(target, 'index.html');
+      if (fs.existsSync(idx)) target = idx;
+    }
+  } catch {}
+  if (!fs.existsSync(target)) return fail(res, 404, '静态资源不存在');
+  let realTarget;
+  try { realTarget = fs.realpathSync(target); } catch { return fail(res, 404, '静态资源不可访问'); }
+  const baseWithSep = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+  if (realTarget !== realBase && !realTarget.startsWith(baseWithSep)) {
+    return fail(res, 403, '禁止越出 HTML 预览目录');
+  }
+  if (!sec.isSafeServePath(realTarget, cfg, safeRoots)) {
+    return fail(res, 403, '资源路径不在允许访问范围内');
+  }
+  const relTag = crypto.createHash('sha256').update(`${hash}:${realTarget}`).digest('hex').slice(0, 16);
+  return streamDiskFile(res, realTarget, relTag, { preferInline: true, noImmutable: true });
 }
 
 async function remoteAction(res, cfg, body) {
@@ -6883,6 +6973,7 @@ module.exports = {
   resolveFilesBatchV2,
   resolveFileReference,
   serveFileRef,
+  serveHtmlPreview,
   fileStore,
   fileHash,
   rememberFile,
