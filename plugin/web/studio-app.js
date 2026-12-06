@@ -5280,6 +5280,9 @@
   function closeModal() {
     const root = $('modal-root');
     if (root) {
+      root.querySelectorAll('video, audio').forEach(m => {
+        try { m.pause(); m.removeAttribute('src'); m.load(); } catch {}
+      });
       const diffClose = root.querySelector('.diff-modal-backdrop [data-act="close"]');
       if (diffClose) diffClose.click();
       root.innerHTML = '';
@@ -5475,6 +5478,8 @@
     const titleEl = modal.querySelector('[data-doc-title]');
     const sizeEl = modal.querySelector('[data-doc-size]');
     const pathEl = modal.querySelector('[data-doc-path]');
+    const barEl = modal.querySelector('.doc-preview-bar');
+    const segEl = modal.querySelector('.doc-preview-seg');
     const reloadBtn = modal.querySelector('[data-doc-act="reload"]');
     const copyLinkBtn = modal.querySelector('[data-doc-act="copy-link"]');
     const copyBtn = modal.querySelector('[data-doc-act="copy"]');
@@ -5482,6 +5487,12 @@
     const dlLink = modal.querySelector('[data-doc-dl]');
     const bodyEl = modal.querySelector('[data-doc-body]');
     const modeBtns = Array.from(modal.querySelectorAll('[data-doc-mode]'));
+
+    const releaseEmbeddedMedia = () => {
+      bodyEl.querySelectorAll('video, audio').forEach(m => {
+        try { m.pause(); m.removeAttribute('src'); m.load(); } catch {}
+      });
+    };
 
     const updateModeButtons = () => {
       modeBtns.forEach(btn => {
@@ -5517,8 +5528,52 @@
       const cur = history[curIdx];
       if (!cur || !loadedOk) return;
       const seq = loadSeq;
+      releaseEmbeddedMedia();
       bodyEl.scrollTop = 0;
       bodyEl.classList.toggle('is-iframe-mode', mode === 'rendered' && cur.kind === 'html');
+      bodyEl.classList.toggle('is-video-mode', cur.kind === 'video');
+      if (cur.kind === 'video') {
+        const forceDlUrl = buildForceDownloadUrl(cur.url);
+        const wrap = document.createElement('div');
+        wrap.className = 'doc-preview-video-wrap';
+        const video = document.createElement('video');
+        video.className = 'doc-preview-video';
+        video.controls = true;
+        video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
+        video.preload = 'metadata';
+        video.src = cur.url;
+        video.addEventListener('error', () => {
+          if (seq !== loadSeq) return;
+          wrap.innerHTML =
+            `<div class="doc-preview-state is-error">` +
+              `<p>当前浏览器/WebView 暂不支持该视频编码（例如 HEVC/H.265），请下载后用系统播放器打开。</p>` +
+              `<a class="btn-primary" href="${esc(forceDlUrl)}" download="${esc(cur.name || 'video.mp4')}">下载视频</a>` +
+            `</div>`;
+        });
+        wrap.appendChild(video);
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(wrap);
+        return;
+      }
+      if (cur.kind === 'audio') {
+        const wrap = document.createElement('div');
+        wrap.className = 'doc-preview-audio-wrap';
+        const label = document.createElement('div');
+        label.className = 'doc-preview-audio-title';
+        label.textContent = cur.name || '音频预览';
+        const audio = document.createElement('audio');
+        audio.className = 'doc-preview-audio';
+        audio.controls = true;
+        audio.preload = 'metadata';
+        audio.src = cur.url;
+        wrap.appendChild(label);
+        wrap.appendChild(audio);
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(wrap);
+        return;
+      }
       if (mode === 'source') {
         if (!rawLoaded) {
           bodyEl.innerHTML = '<div class="doc-preview-state">正在读取源码…</div>';
@@ -5594,6 +5649,7 @@
 
     const loadCurrent = async () => {
       const seq = ++loadSeq;
+      releaseEmbeddedMedia();
       loadedOk = false;
       rawLoaded = false;
       rawText = '';
@@ -5602,8 +5658,12 @@
       if (!cur) return;
       backBtn.hidden = curIdx <= 0;
       const isHtml = cur.kind === 'html';
-      badgeEl.textContent = isHtml ? 'HTML' : 'MD';
-      badgeEl.dataset.kind = isHtml ? 'html' : 'markdown';
+      const isVideo = cur.kind === 'video';
+      const isAudio = cur.kind === 'audio';
+      const isMedia = isVideo || isAudio;
+      const extUpper = String((cur.name || cur.path || '').split('.').pop() || '').replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 4);
+      badgeEl.textContent = isHtml ? 'HTML' : isVideo ? (extUpper || 'MP4') : isAudio ? (extUpper || 'AUDIO') : 'MD';
+      badgeEl.dataset.kind = cur.kind || 'markdown';
       titleEl.textContent = cur.name || (cur.path ? cur.path.split(/[\\/]/).pop() : '文档预览');
       titleEl.title = cur.path || cur.name || '';
       if (cur.size != null && cur.size !== '' && Number.isFinite(Number(cur.size))) {
@@ -5619,10 +5679,14 @@
       } else {
         pathEl.hidden = true;
       }
-      copyLinkBtn.hidden = !isHtml;
+      if (segEl) segEl.hidden = isMedia;
+      if (barEl) barEl.classList.toggle('is-media', isMedia);
+      copyBtn.hidden = isMedia;
+      fsBtn.hidden = isAudio;
+      copyLinkBtn.hidden = !(isHtml || isMedia);
       updateModeButtons();
-      bodyEl.classList.remove('is-iframe-mode');
-      bodyEl.innerHTML = '<div class="doc-preview-state">正在加载文档…</div>';
+      bodyEl.classList.remove('is-iframe-mode', 'is-video-mode');
+      bodyEl.innerHTML = `<div class="doc-preview-state">${isMedia ? '正在加载媒体…' : '正在加载文档…'}</div>`;
 
       let fileUrl = cur.url || '';
       let previewUrl = cur.previewUrl || '';
@@ -5666,6 +5730,14 @@
       dlLink.href = forceDlUrl;
       dlLink.download = fileName || 'document';
       dlLink.classList.remove('is-disabled');
+
+      if (cur.kind === 'video' || cur.kind === 'audio') {
+        livePreviewUrl = fileUrl;
+        copyLinkBtn.hidden = !livePreviewUrl;
+        loadedOk = true;
+        renderContent();
+        return;
+      }
 
       if (cur.kind === 'html') {
         livePreviewUrl = previewUrl || deriveHtmlPreviewUrl(fileUrl, fileName);
@@ -5720,6 +5792,13 @@
     reloadBtn.addEventListener('click', () => {
       const cur = history[curIdx];
       if (!cur) return;
+      if (cur.kind === 'video' || cur.kind === 'audio') {
+        const media = bodyEl.querySelector('video, audio');
+        if (media) {
+          try { media.load(); } catch {}
+          return;
+        }
+      }
       if (mode === 'rendered' && cur.kind === 'html' && livePreviewUrl) {
         const iframe = bodyEl.querySelector('.doc-preview-iframe');
         if (iframe) {

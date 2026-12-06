@@ -5467,7 +5467,8 @@ const FILE_MIME = {
   '.webp': 'image/webp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.bmp': 'image/bmp', '.avif': 'image/avif',
   '.pdf': 'application/pdf',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
-  '.mp4': 'video/mp4', '.webm': 'video/webm',
+  '.aac': 'audio/aac', '.flac': 'audio/flac',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v', '.ogv': 'video/ogg', '.mkv': 'video/x-matroska',
   // 二进制/工程包：反重力桌面里这些也会渲染成可点的文件，手机端同样给下载链接
   '.pkgx': 'application/octet-stream', '.pkg': 'application/octet-stream',
   '.bin': 'application/octet-stream', '.so': 'application/octet-stream',

@@ -169,13 +169,18 @@ test('serveHtmlPreview 托管 HTML 同目录静态资源、自动重定向入口
   assert.equal(nonHtmlRes.statusCode, 400);
 });
 
-test('studio-render.js: Markdown 与 HTML 文件渲染为在线预览 chip，支持相对路径解析与 previewUrl', () => {
+test('studio-render.js: Markdown、HTML 与 MP4/音视频文件渲染为在线预览 chip，支持相对路径解析与 previewUrl', () => {
   const SR = loadStudioRender();
   assert.equal(SR.getPreviewableKind('/a/b/README.md'), 'markdown');
   assert.equal(SR.getPreviewableKind('/a/b/page.HTM'), 'html');
+  assert.equal(SR.getPreviewableKind('/a/b/demo.mp4'), 'video');
+  assert.equal(SR.getPreviewableKind('/a/b/clip.MOV'), 'video');
+  assert.equal(SR.getPreviewableKind('/a/b/voice.mp3'), 'audio');
   assert.equal(SR.getPreviewableKind('/a/b/archive.zip'), '');
   assert.equal(SR.getPreviewableKind('noext', 'text/markdown; charset=utf-8'), 'markdown');
   assert.equal(SR.getPreviewableKind('noext', 'text/html; charset=utf-8'), 'html');
+  assert.equal(SR.getPreviewableKind('noext', 'video/mp4'), 'video');
+  assert.equal(SR.getPreviewableKind('noext', 'audio/mpeg'), 'audio');
 
   assert.equal(SR.resolveRelativeDocPath('./sub/spec.md', '/home/user/docs'), '/home/user/docs/sub/spec.md');
   assert.equal(SR.resolveRelativeDocPath('../README.md', '/home/user/docs/sub'), '/home/user/docs/README.md');
@@ -184,22 +189,25 @@ test('studio-render.js: Markdown 与 HTML 文件渲染为在线预览 chip，支
   const resolvedFiles = {
     '/home/user/docs/notes.md': { ok: true, file: { name: 'notes.md', size: 128, mime: 'text/markdown; charset=utf-8', downloadUrl: '/api/sessions/t1/files/aaa' } },
     '/home/user/docs/index.html': { ok: true, file: { name: 'index.html', size: 256, mime: 'text/html; charset=utf-8', downloadUrl: '/api/sessions/t1/files/bbb', previewUrl: '/api/sessions/t1/preview/bbb/index.html' } },
+    '/home/user/docs/run.mp4': { ok: true, file: { name: 'run.mp4', size: 2048000, mime: 'video/mp4', downloadUrl: '/api/sessions/t1/files/ddd' } },
     '/home/user/docs/bundle.zip': { ok: true, file: { name: 'bundle.zip', size: 512, mime: 'application/zip', downloadUrl: '/api/sessions/t1/files/ccc' } },
   };
 
   const mdHtml = SR.renderMarkdown(
-    '查看 [说明](file:///home/user/docs/notes.md#L10-L20)、[页面](./index.html) 和 [压缩包](file:///home/user/docs/bundle.zip)',
+    '查看 [说明](file:///home/user/docs/notes.md#L10-L20)、[页面](./index.html)、[录像](./run.mp4) 和 [压缩包](file:///home/user/docs/bundle.zip)',
     { resolvedFiles, basePath: '/agy', docDir: '/home/user/docs' }
   );
 
   assert.match(mdHtml, /class="file-chip is-resolved is-previewable"[^>]*data-preview-kind="markdown"[^>]*data-line-anchor="L10-L20"/);
   assert.match(mdHtml, /class="file-chip is-resolved is-previewable"[^>]*href="\/agy\/api\/sessions\/t1\/preview\/bbb\/index\.html"[^>]*data-preview-kind="html"[^>]*data-preview-url="\/agy\/api\/sessions\/t1\/preview\/bbb\/index\.html"/);
+  assert.match(mdHtml, /class="file-chip is-resolved is-previewable"[^>]*data-preview-kind="video"[^>]*data-file-url="\/agy\/api\/sessions\/t1\/files\/ddd"/);
   assert.doesNotMatch(mdHtml, /data-preview-kind="markdown"[^>]*download=/);
   assert.doesNotMatch(mdHtml, /data-preview-kind="html"[^>]*download=/);
+  assert.doesNotMatch(mdHtml, /data-preview-kind="video"[^>]*download=/);
   assert.match(mdHtml, /href="\/agy\/api\/sessions\/t1\/files\/ccc"[^>]*download="bundle\.zip"/);
 });
 
-test('studio-app.js 与 studio.css: 语法有效、HTML 应用内 iframe 容器与全屏/刷新/复制链接完备、样式合规', () => {
+test('studio-app.js 与 studio.css: 语法有效、HTML/视频应用内容器与全屏/刷新/复制链接完备、样式合规', () => {
   assert.doesNotThrow(() => new Function(renderSrc));
   assert.doesNotThrow(() => new Function(appSrc));
 
@@ -208,6 +216,8 @@ test('studio-app.js 与 studio.css: 语法有效、HTML 应用内 iframe 容器�
   assert.match(appSrc, /function buildForceDownloadUrl\(/);
   assert.match(appSrc, /function deriveHtmlPreviewUrl\(/);
   assert.match(appSrc, /iframe\.src = livePreviewUrl/);
+  assert.match(appSrc, /doc-preview-video/);
+  assert.match(appSrc, /playsinline/);
   assert.match(appSrc, /data-doc-act="fullscreen"/);
   assert.match(appSrc, /data-doc-act="copy-link"/);
   assert.match(appSrc, /data-doc-act="reload"/);
@@ -215,5 +225,6 @@ test('studio-app.js 与 studio.css: 语法有效、HTML 应用内 iframe 容器�
   assert.match(cssSrc, /\.doc-preview-modal\s*\{/);
   assert.match(cssSrc, /\.doc-preview-modal\.is-fullscreen\s*\{/);
   assert.match(cssSrc, /\.doc-preview-iframe\s*\{/);
+  assert.match(cssSrc, /\.doc-preview-video\s*\{/);
   assert.doesNotMatch(cssSrc, /var\(--(?:surface|bg-elev|muted|danger)\b/);
 });

@@ -123,10 +123,20 @@
     return /^(html?|xhtml)$/i.test(pathExt(p));
   }
 
+  function isVideoPath(p) {
+    return /^(mp4|webm|mov|m4v|ogv)$/i.test(pathExt(p));
+  }
+
+  function isAudioPath(p) {
+    return /^(mp3|wav|ogg|m4a|aac|flac)$/i.test(pathExt(p));
+  }
+
   function getPreviewableKind(pathOrName, mime) {
     const m = String(mime || '').trim().toLowerCase();
     if (isMarkdownPath(pathOrName) || /^text\/(?:x-)?markdown\b/.test(m)) return 'markdown';
     if (isHtmlPath(pathOrName) || /^(?:text\/html|application\/xhtml\+xml)\b/.test(m)) return 'html';
+    if (isVideoPath(pathOrName) || /^video\//.test(m)) return 'video';
+    if (isAudioPath(pathOrName) || /^audio\//.test(m)) return 'audio';
     return '';
   }
 
@@ -3935,6 +3945,8 @@
     highlightCode,
     isMarkdownPath,
     isHtmlPath,
+    isVideoPath,
+    isAudioPath,
     getPreviewableKind,
     resolveRelativeDocPath,
     wireMarkdownInteractions,
