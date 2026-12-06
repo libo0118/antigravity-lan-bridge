@@ -5403,31 +5403,45 @@
     modal.setAttribute('aria-modal', 'true');
     const icons = SR().icons || {};
     const closeSvg = icons.close || '&times;';
+    const svgBack = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgRefresh = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42M13 3.2v2.4h-2.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgLink = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.6 9.4l2.8-2.8M5.4 10.6l-1.1 1.1a2.3 2.3 0 0 1-3.25-3.25l1.7-1.7a2.3 2.3 0 0 1 3.25 0M10.6 5.4l1.1-1.1a2.3 2.3 0 0 1 3.25 3.25l-1.7 1.7a2.3 2.3 0 0 1-3.25 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgCopy = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6" stroke="currentColor" stroke-width="1.45"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>';
+    const svgCheck = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgDownload = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.6v7.4M5 7.4L8 10.4l3-3M2.8 12.6h10.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgExpand = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 2.6h3.4V6M6 13.4H2.6V10M13.4 2.6L9.4 6.6M2.6 13.4l4-4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const svgShrink = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.6 6.4h3.2M9.6 6.4V3.2M9.6 6.4l3.6-3.6M6.4 9.6H3.2M6.4 9.6v3.2M6.4 9.6l-3.6 3.6" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
     modal.innerHTML =
       '<div class="doc-preview-head">' +
-        '<div class="doc-preview-meta">' +
-          '<button type="button" class="mini-btn doc-preview-back" data-doc-act="back" hidden>← 返回</button>' +
-          '<span class="doc-preview-badge" data-doc-badge>MD</span>' +
-          '<div class="doc-preview-title-box">' +
-            '<div class="doc-preview-title-row">' +
-              '<span class="doc-preview-title" data-doc-title>文档预览</span>' +
-              '<span class="doc-preview-size" data-doc-size hidden></span>' +
+        '<div class="doc-preview-top">' +
+          '<div class="doc-preview-meta">' +
+            '<button type="button" class="doc-icon-btn doc-preview-back" data-doc-act="back" aria-label="返回上一篇" title="返回上一篇" hidden>' + svgBack + '</button>' +
+            '<span class="doc-preview-badge" data-doc-badge>MD</span>' +
+            '<div class="doc-preview-title-box">' +
+              '<div class="doc-preview-title-row">' +
+                '<span class="doc-preview-title" data-doc-title>文档预览</span>' +
+                '<span class="doc-preview-size" data-doc-size hidden></span>' +
+              '</div>' +
+              '<div class="doc-preview-sub" data-doc-path hidden></div>' +
             '</div>' +
-            '<div class="doc-preview-sub" data-doc-path hidden></div>' +
+          '</div>' +
+          '<div class="doc-preview-win-btns">' +
+            '<button type="button" class="doc-icon-btn" data-doc-act="fullscreen" aria-label="全屏切换" title="全屏">' + svgExpand + '</button>' +
+            '<button type="button" class="doc-icon-btn doc-close-btn" data-close-modal="1" aria-label="关闭" title="关闭">' + closeSvg + '</button>' +
           '</div>' +
         '</div>' +
-        '<div class="doc-preview-actions">' +
+        '<div class="doc-preview-bar">' +
           '<div class="doc-preview-seg" role="tablist" aria-label="预览视图">' +
             '<button type="button" class="doc-preview-seg-btn is-active" role="tab" aria-selected="true" data-doc-mode="rendered">渲染</button>' +
             '<button type="button" class="doc-preview-seg-btn" role="tab" aria-selected="false" data-doc-mode="source">源码</button>' +
           '</div>' +
-          '<button type="button" class="mini-btn" data-doc-act="reload" title="重新加载最新内容">刷新</button>' +
-          '<button type="button" class="mini-btn" data-doc-act="copy-link" hidden title="复制在线预览链接">链接</button>' +
-          '<button type="button" class="mini-btn" data-doc-act="copy">复制</button>' +
-          '<button type="button" class="mini-btn" data-doc-act="fullscreen">全屏</button>' +
-          '<a class="mini-btn doc-preview-dl" data-doc-dl href="#" download>下载</a>' +
-          '<button type="button" class="icon-btn" data-close-modal="1" aria-label="关闭">' + closeSvg + '</button>' +
+          '<div class="doc-preview-tools">' +
+            '<button type="button" class="doc-icon-btn" data-doc-act="reload" aria-label="刷新" title="重新加载最新内容">' + svgRefresh + '</button>' +
+            '<button type="button" class="doc-icon-btn" data-doc-act="copy-link" aria-label="复制链接" title="复制在线预览链接" hidden>' + svgLink + '</button>' +
+            '<button type="button" class="doc-icon-btn" data-doc-act="copy" aria-label="复制源码" title="复制源码">' + svgCopy + '</button>' +
+            '<a class="doc-preview-dl" data-doc-dl href="#" download>' + svgDownload + '<span>下载</span></a>' +
+          '</div>' +
         '</div>' +
       '</div>' +
       '<div class="doc-preview-body" data-doc-body></div>';
@@ -5703,9 +5717,13 @@
       try { absUrl = new URL(livePreviewUrl, location.href).href; } catch {}
       const copyFn = SR().copyText;
       Promise.resolve(copyFn ? copyFn(absUrl) : navigator.clipboard.writeText(absUrl)).then(() => {
-        const orig = copyLinkBtn.textContent;
-        copyLinkBtn.textContent = '已复制';
-        setTimeout(() => { copyLinkBtn.textContent = orig; }, 1400);
+        copyLinkBtn.innerHTML = svgCheck;
+        copyLinkBtn.classList.add('is-done');
+        showToast('已复制在线预览链接', 'ok', 1600);
+        setTimeout(() => {
+          copyLinkBtn.innerHTML = svgLink;
+          copyLinkBtn.classList.remove('is-done');
+        }, 1400);
       }).catch(() => showToast('复制链接失败', 'error'));
     });
 
@@ -5714,7 +5732,9 @@
       modal.classList.toggle('is-fullscreen', isFullscreen);
       const bd = modal.closest('.modal-backdrop');
       if (bd) bd.classList.toggle('is-doc-fullscreen', isFullscreen);
-      fsBtn.textContent = isFullscreen ? '还原' : '全屏';
+      fsBtn.innerHTML = isFullscreen ? svgShrink : svgExpand;
+      fsBtn.title = isFullscreen ? '还原窗口' : '全屏';
+      fsBtn.setAttribute('aria-label', isFullscreen ? '还原窗口' : '全屏');
     });
 
     modeBtns.forEach(btn => {
@@ -5743,9 +5763,13 @@
       }
       const copyFn = SR().copyText;
       Promise.resolve(copyFn ? copyFn(rawText) : navigator.clipboard.writeText(rawText)).then(() => {
-        const orig = copyBtn.textContent;
-        copyBtn.textContent = '已复制';
-        setTimeout(() => { copyBtn.textContent = orig; }, 1400);
+        copyBtn.innerHTML = svgCheck;
+        copyBtn.classList.add('is-done');
+        showToast('已复制文档源码', 'ok', 1600);
+        setTimeout(() => {
+          copyBtn.innerHTML = svgCopy;
+          copyBtn.classList.remove('is-done');
+        }, 1400);
       }).catch(() => showToast('复制失败', 'error'));
     });
 
