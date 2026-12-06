@@ -272,6 +272,10 @@
       nativeStopResolve: null,
       speechRec: null,
       speechBuffer: '',
+      doubaoQuota: null,
+      doubaoQuotaLoading: false,
+      doubaoQuotaFetchedAt: 0,
+      doubaoQuotaPromise: null,
     },
     logHistory: new Map(),
     logCountWindow: [],
@@ -3342,6 +3346,7 @@
       if (thread.permissionMode) S.settings.permissionMode = thread.permissionMode;
       syncSettingsUi();
       syncVoiceEngineUi();
+      if (getVoiceEnginePref() === 'doubao' && isAiHubEmbed()) loadDoubaoQuota();
     }
     S.lastServerSettingsSig = srvSig;
 
@@ -6129,6 +6134,7 @@
       }
       syncSettingsUi();
       syncVoiceEngineUi();
+      if (getVoiceEnginePref() === 'doubao' && isAiHubEmbed()) loadDoubaoQuota();
     }
     setVisible($('mobile-more-drawer'), want);
     const btn = $('btn-mobile-more');
@@ -6342,7 +6348,49 @@
     const next = (mode === 'doubao' || mode === 'local') ? mode : 'native';
     lsSet(VOICE_ENGINE_STORAGE_KEY, next);
     if (typeof syncVoiceEngineUi === 'function') syncVoiceEngineUi();
+    if (next === 'doubao' && typeof isAiHubEmbed === 'function' && isAiHubEmbed() && typeof loadDoubaoQuota === 'function') {
+      loadDoubaoQuota();
+    }
     return next;
+  }
+
+  function loadDoubaoQuota({ force = false } = {}) {
+    if (typeof isAiHubEmbed !== 'function' || !isAiHubEmbed()) return Promise.resolve(null);
+    if (!force && S.voice.doubaoQuotaPromise) return S.voice.doubaoQuotaPromise;
+    const now = Date.now();
+    if (!force && S.voice.doubaoQuotaFetchedAt > 0 && (now - S.voice.doubaoQuotaFetchedAt) < 60000) {
+      return Promise.resolve(S.voice.doubaoQuota);
+    }
+    S.voice.doubaoQuotaLoading = true;
+    const req = (async () => {
+      try {
+        const url = force ? '/ai/api/asr/quota?refresh=1' : '/ai/api/asr/quota';
+        const res = await fetch(url, { credentials: 'same-origin' });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (data && typeof data === 'object') {
+          S.voice.doubaoQuota = data;
+        } else if (!res.ok) {
+          S.voice.doubaoQuota = { ok: false, configured: true, message: `额度查询失败（HTTP ${res.status}）` };
+        }
+        S.voice.doubaoQuotaFetchedAt = Date.now();
+      } catch (err) {
+        S.voice.doubaoQuota = {
+          ok: false,
+          configured: true,
+          message: (err && err.message) ? `额度查询失败：${err.message}` : '额度查询失败',
+        };
+        S.voice.doubaoQuotaFetchedAt = Date.now();
+      } finally {
+        S.voice.doubaoQuotaLoading = false;
+        if (S.voice.doubaoQuotaPromise === req) S.voice.doubaoQuotaPromise = null;
+        if (typeof syncVoiceEngineUi === 'function') syncVoiceEngineUi();
+      }
+      return S.voice.doubaoQuota;
+    })();
+    S.voice.doubaoQuotaPromise = req;
+    return req;
   }
 
   function getWebSpeechRecognitionCtor() {
@@ -6373,7 +6421,13 @@
 
   function getVoiceEngineDisplayLabel() {
     const pref = getVoiceEnginePref();
-    if (pref === 'doubao') return '豆包火山引擎';
+    if (pref === 'doubao') {
+      const q = S.voice.doubaoQuota;
+      if (q && q.ok && q.found && q.shortLabel) {
+        return `豆包火山引擎 · ${q.shortLabel}`;
+      }
+      return '豆包火山引擎';
+    }
     if (pref === 'local') return '本地服务端';
     const bridge = getNativeAsrBridge();
     const plat = getNativeAsrPlatform();
@@ -6962,6 +7016,7 @@
         showToast('未识别到有效语音', 'info', 2400);
         return;
       }
+      if (isDoubao) loadDoubaoQuota({ force: true });
       if (useLiveApply) {
         applyLiveVoiceText(text);
       } else {
@@ -7082,6 +7137,7 @@
         return;
       }
       const finalText = String(data.text || '').trim();
+      if (getVoiceEnginePref() === 'doubao') loadDoubaoQuota({ force: true });
       if (finalText) {
         applyLiveVoiceText(finalText);
       } else if (S.voice.lastAppliedValue === `${S.voice.anchorPrefix}${S.voice.anchorSuffix}`) {
@@ -7164,16 +7220,23 @@
     let activeEngine = getVoiceEnginePref();
     let loadingCfg = embed;
     let busy = false;
+    let quotaBusy = false;
     let serverCfg = { doubao: null, local: null };
     let statusMsg = '';
     let statusKind = 'info';
+    let quotaStatusMsg = '';
+    let quotaStatusKind = 'info';
     let formDirty = false;
+    let quotaFormDirty = false;
     const draft = {
       authMode: 'apikey',
       resourceId: 'volc.seedasr.sauc.duration',
       apiKey: '',
       appId: '',
       accessToken: '',
+      volcAccessKeyId: '',
+      volcSecretAccessKey: '',
+      volcProjectName: 'default',
     };
 
     const wrap = document.createElement('div');
@@ -7186,6 +7249,12 @@
       if (appEl) draft.appId = appEl.value;
       const tokEl = wrap.querySelector('#ve-access-token');
       if (tokEl) draft.accessToken = tokEl.value;
+      const akEl = wrap.querySelector('#ve-volc-ak');
+      if (akEl) draft.volcAccessKeyId = akEl.value;
+      const skEl = wrap.querySelector('#ve-volc-sk');
+      if (skEl) draft.volcSecretAccessKey = skEl.value;
+      const projEl = wrap.querySelector('#ve-volc-project');
+      if (projEl) draft.volcProjectName = projEl.value;
     };
 
     const nativeStatusText = () => {
@@ -7215,12 +7284,14 @@
       const prevScroll = prevBody ? prevBody.scrollTop : 0;
       const db = serverCfg.doubao;
       const loc = serverCfg.local;
+      const q = S.voice.doubaoQuota;
+      const quotaSuffix = (q && q.ok && q.found && q.shortLabel) ? ` · ${q.shortLabel}` : '';
       const dbDesc = !embed
         ? '需通过 AI 管理中心访问后配置与使用'
         : loadingCfg
           ? '正在读取火山引擎配置…'
           : (db && db.configured)
-            ? `已配置（${db.mode === 'stream' ? '流式 2.0' : '极速识别'}）`
+            ? `已配置（${db.mode === 'stream' ? '流式 2.0' : '极速识别'}）${quotaSuffix}`
             : '未配置密钥，请在下方填写并保存';
       const locDesc = !embed
         ? '备用 · 需通过 AI 管理中心访问'
@@ -7274,6 +7345,46 @@
           ? `<div class="voice-engine-status is-${esc(statusKind)}">${esc(statusMsg)}</div>`
           : '';
 
+        const akPh = (db && db.volcAccessKeyIdMask) ? `已存 ${db.volcAccessKeyIdMask}（留空不修改）` : '输入火山 IAM AccessKey ID';
+        const skPh = (db && db.volcSecretAccessKeyMask) ? `已存 ${db.volcSecretAccessKeyMask}（留空不修改）` : '输入火山 IAM SecretAccessKey';
+        const quotaBadge = loadingCfg
+          ? '加载中…'
+          : (db && db.quotaConfigured ? '已配置 AK/SK' : '未配置');
+
+        let quotaCardHtml = '';
+        if (S.voice.doubaoQuotaLoading && !q) {
+          quotaCardHtml = `<div class="voice-quota-card"><div class="voice-quota-main">正在查询火山资源包余额…</div></div>`;
+        } else if (q && q.ok && q.found) {
+          const metaParts = [`资源 ID：${q.resourceId || draft.resourceId}`, `项目：${q.projectName || draft.volcProjectName || 'default'}`];
+          if (q.packCount) metaParts.push(`有效资源包 ${q.packCount} 个`);
+          if (q.cached) metaParts.push('缓存');
+          quotaCardHtml = `<div class="voice-quota-card is-ok">` +
+            `<div class="voice-quota-main">${esc(q.detailLabel || q.shortLabel || '已查到可用资源包')}</div>` +
+            `<div class="voice-quota-meta">${esc(metaParts.join(' · '))}</div>` +
+            `</div>`;
+        } else if (q && q.ok === false) {
+          quotaCardHtml = `<div class="voice-quota-card is-err">` +
+            `<div class="voice-quota-main">${esc(q.message || '火山资源包余额查询失败')}</div>` +
+            `${q.error ? `<div class="voice-quota-meta">错误码：${esc(q.error)}</div>` : ''}` +
+            `</div>`;
+        } else if ((q && q.configured === false) || (db && !db.quotaConfigured)) {
+          quotaCardHtml = `<div class="voice-quota-card">` +
+            `<div class="voice-quota-main">未配置火山 IAM AK/SK</div>` +
+            `<div class="voice-quota-meta">填写具备 SpeechSaaSProdReadOnlyAccess 只读权限的 AK/SK 后，可展示剩余语音资源包时长</div>` +
+            `</div>`;
+        } else if (q && q.ok && !q.found) {
+          quotaCardHtml = `<div class="voice-quota-card is-warn">` +
+            `<div class="voice-quota-main">${esc(q.message || '未查到匹配的语音资源包')}</div>` +
+            `<div class="voice-quota-meta">当前资源 ID：${esc(q.resourceId || draft.resourceId)} · 若使用按量付费则无预付资源包</div>` +
+            `</div>`;
+        } else {
+          quotaCardHtml = `<div class="voice-quota-card"><div class="voice-quota-main">等待查询火山资源包余额</div></div>`;
+        }
+
+        const quotaStatusHtml = quotaStatusMsg
+          ? `<div class="voice-engine-status is-${esc(quotaStatusKind)}">${esc(quotaStatusMsg)}</div>`
+          : '';
+
         configHtml = `<section class="settings-modal-section">` +
           `<div class="settings-section-hd"><span>豆包火山引擎配置</span><span class="settings-section-sub">${esc(badgeText)}</span></div>` +
           `<div class="voice-engine-form">` +
@@ -7295,6 +7406,30 @@
           `<button id="btn-ve-save" class="btn-primary" type="button" ${busy ? 'disabled' : ''}>保存火山配置</button>` +
           `<button id="btn-ve-test" class="btn-icon-text" type="button" ${busy ? 'disabled' : ''}>测试连接</button>` +
           `${(db && db.configured) ? `<button id="btn-ve-clear" class="btn-ghost" type="button" ${busy ? 'disabled' : ''}>清空密钥</button>` : ''}` +
+          `</div>` +
+          `</div>` +
+          `</section>` +
+          `<section class="settings-modal-section">` +
+          `<div class="settings-section-hd"><span>官方额度查询（火山 IAM AK/SK）</span><span class="settings-section-sub">${esc(quotaBadge)}</span></div>` +
+          `<div class="voice-engine-form">` +
+          quotaCardHtml +
+          `<div class="voice-engine-field">` +
+          `<label for="ve-volc-ak"><span>AccessKey ID (AK)</span>${db && db.volcAccessKeyIdMask ? `<span class="field-hint">${esc(db.volcAccessKeyIdMask)}</span>` : ''}</label>` +
+          `<input id="ve-volc-ak" type="text" autocomplete="off" value="${esc(draft.volcAccessKeyId)}" placeholder="${esc(akPh)}" ${quotaBusy ? 'disabled' : ''}>` +
+          `</div>` +
+          `<div class="voice-engine-field">` +
+          `<label for="ve-volc-sk"><span>SecretAccessKey (SK)</span>${db && db.volcSecretAccessKeyMask ? `<span class="field-hint">${esc(db.volcSecretAccessKeyMask)}</span>` : ''}</label>` +
+          `<input id="ve-volc-sk" type="password" autocomplete="new-password" value="${esc(draft.volcSecretAccessKey)}" placeholder="${esc(skPh)}" ${quotaBusy ? 'disabled' : ''}>` +
+          `</div>` +
+          `<div class="voice-engine-field">` +
+          `<label for="ve-volc-project"><span>项目名称 (ProjectName)</span><span class="field-hint">默认 default</span></label>` +
+          `<input id="ve-volc-project" type="text" autocomplete="off" value="${esc(draft.volcProjectName)}" placeholder="default" ${quotaBusy ? 'disabled' : ''}>` +
+          `</div>` +
+          quotaStatusHtml +
+          `<div class="voice-engine-actions">` +
+          `<button id="btn-ve-quota-save" class="btn-primary" type="button" ${quotaBusy ? 'disabled' : ''}>保存并查额度</button>` +
+          `<button id="btn-ve-quota-refresh" class="btn-icon-text" type="button" ${quotaBusy ? 'disabled' : ''}>刷新额度</button>` +
+          `${(db && db.quotaConfigured) ? `<button id="btn-ve-quota-clear" class="btn-ghost" type="button" ${quotaBusy ? 'disabled' : ''}>清空 AK/SK</button>` : ''}` +
           `</div>` +
           `</div>` +
           `</section>`;
@@ -7333,6 +7468,9 @@
             if (serverCfg.doubao.resourceId) {
               draft.resourceId = serverCfg.doubao.resourceId;
             }
+          }
+          if (!quotaFormDirty && serverCfg.doubao && serverCfg.doubao.volcProjectName) {
+            draft.volcProjectName = serverCfg.doubao.volcProjectName;
           }
         } else if (data && data.message) {
           statusMsg = data.message;
@@ -7457,8 +7595,177 @@
       }
     };
 
+    const handleSaveQuotaConfig = async () => {
+      if (quotaBusy) return;
+      syncDraftFromDom();
+      const proj = String(draft.volcProjectName || '').trim() || 'default';
+      if (proj.length > 64) {
+        quotaStatusMsg = '项目名称长度不可超过 64 个字符';
+        quotaStatusKind = 'err';
+        renderBody();
+        return;
+      }
+      const payload = { volcProjectName: proj };
+      const ak = String(draft.volcAccessKeyId || '').trim();
+      const sk = String(draft.volcSecretAccessKey || '').trim();
+      if (ak) payload.volcAccessKeyId = ak;
+      if (sk) payload.volcSecretAccessKey = sk;
+      quotaBusy = true;
+      quotaStatusMsg = '正在保存 AK/SK 并查询额度…';
+      quotaStatusKind = 'info';
+      renderBody();
+      try {
+        const res = await fetch('/ai/api/asr/config', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (!wrap.isConnected) return;
+        if (!res.ok || !data || data.ok === false) {
+          quotaStatusMsg = (data && (data.message || data.error)) || `保存 AK/SK 失败（HTTP ${res.status}）`;
+          quotaStatusKind = 'err';
+          return;
+        }
+        serverCfg = { doubao: data.doubao || null, local: data.local || null };
+        draft.volcAccessKeyId = '';
+        draft.volcSecretAccessKey = '';
+        quotaFormDirty = false;
+        if (serverCfg.doubao && serverCfg.doubao.volcProjectName) {
+          draft.volcProjectName = serverCfg.doubao.volcProjectName;
+        }
+        const qRes = await loadDoubaoQuota({ force: true });
+        if (!wrap.isConnected) return;
+        if (qRes && qRes.ok === false) {
+          quotaStatusMsg = qRes.message || 'AK/SK 已保存，但额度查询失败';
+          quotaStatusKind = 'err';
+        } else if (qRes && qRes.found) {
+          quotaStatusMsg = `AK/SK 已保存 · ${qRes.detailLabel || qRes.shortLabel || '已刷新额度'}`;
+          quotaStatusKind = 'ok';
+        } else if (qRes && qRes.configured === false) {
+          quotaStatusMsg = '已保存（AK 与 SK 均填写后可查询额度）';
+          quotaStatusKind = 'warn';
+        } else {
+          quotaStatusMsg = (qRes && qRes.message) || 'AK/SK 已保存，当前未查到匹配资源包';
+          quotaStatusKind = 'warn';
+        }
+      } catch (err) {
+        if (!wrap.isConnected) return;
+        quotaStatusMsg = (err && err.message) ? `保存失败：${err.message}` : '保存请求失败，请检查网络';
+        quotaStatusKind = 'err';
+      } finally {
+        quotaBusy = false;
+        if (wrap.isConnected) renderBody();
+      }
+    };
+
+    const handleRefreshQuota = async () => {
+      if (quotaBusy) return;
+      syncDraftFromDom();
+      const ak = String(draft.volcAccessKeyId || '').trim();
+      const sk = String(draft.volcSecretAccessKey || '').trim();
+      const proj = String(draft.volcProjectName || '').trim() || 'default';
+      const rid = String(draft.resourceId || '').trim();
+      quotaBusy = true;
+      quotaStatusMsg = '正在刷新火山资源包余额…';
+      quotaStatusKind = 'info';
+      renderBody();
+      try {
+        let qRes = null;
+        if (ak || sk) {
+          const body = { volcProjectName: proj };
+          if (ak) body.volcAccessKeyId = ak;
+          if (sk) body.volcSecretAccessKey = sk;
+          if (rid) body.resourceId = rid;
+          const res = await fetch('/ai/api/asr/quota', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const raw = await res.text();
+          try { qRes = raw ? JSON.parse(raw) : null; } catch { qRes = null; }
+          if (!wrap.isConnected) return;
+          if (!qRes) {
+            qRes = { ok: false, configured: true, message: `额度查询失败（HTTP ${res.status}）` };
+          }
+          S.voice.doubaoQuota = qRes;
+          S.voice.doubaoQuotaFetchedAt = Date.now();
+          syncVoiceEngineUi();
+        } else {
+          qRes = await loadDoubaoQuota({ force: true });
+          if (!wrap.isConnected) return;
+        }
+        if (qRes && qRes.ok === false) {
+          quotaStatusMsg = qRes.message || '额度刷新失败';
+          quotaStatusKind = 'err';
+        } else if (qRes && qRes.found) {
+          quotaStatusMsg = `已刷新：${qRes.detailLabel || qRes.shortLabel}`;
+          quotaStatusKind = 'ok';
+        } else if (qRes && qRes.configured === false) {
+          quotaStatusMsg = qRes.message || '未配置火山 IAM AK/SK';
+          quotaStatusKind = 'warn';
+        } else {
+          quotaStatusMsg = (qRes && qRes.message) || '未查到匹配资源包';
+          quotaStatusKind = 'warn';
+        }
+      } catch (err) {
+        if (!wrap.isConnected) return;
+        quotaStatusMsg = (err && err.message) ? `刷新失败：${err.message}` : '刷新请求失败，请检查网络';
+        quotaStatusKind = 'err';
+      } finally {
+        quotaBusy = false;
+        if (wrap.isConnected) renderBody();
+      }
+    };
+
+    const handleClearQuotaConfig = async () => {
+      if (quotaBusy) return;
+      quotaBusy = true;
+      quotaStatusMsg = '正在清空火山 IAM AK/SK…';
+      quotaStatusKind = 'info';
+      renderBody();
+      try {
+        const res = await fetch('/ai/api/asr/config', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clearVolcIam: true }),
+        });
+        const raw = await res.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+        if (!wrap.isConnected) return;
+        if (!res.ok || !data || data.ok === false) {
+          quotaStatusMsg = (data && (data.message || data.error)) || `清空失败（HTTP ${res.status}）`;
+          quotaStatusKind = 'err';
+        } else {
+          serverCfg = { doubao: data.doubao || null, local: data.local || null };
+          draft.volcAccessKeyId = '';
+          draft.volcSecretAccessKey = '';
+          quotaFormDirty = false;
+          S.voice.doubaoQuota = null;
+          S.voice.doubaoQuotaFetchedAt = 0;
+          syncVoiceEngineUi();
+          quotaStatusMsg = '已清空火山 IAM AK/SK';
+          quotaStatusKind = 'ok';
+        }
+      } catch (err) {
+        if (!wrap.isConnected) return;
+        quotaStatusMsg = (err && err.message) ? `清空失败：${err.message}` : '清空请求失败，请检查网络';
+        quotaStatusKind = 'err';
+      } finally {
+        quotaBusy = false;
+        if (wrap.isConnected) renderBody();
+      }
+    };
+
     wrap.addEventListener('input', ev => {
-      if (ev.target && ev.target.closest('#ve-resource-id, #ve-api-key, #ve-app-id, #ve-access-token')) {
+      if (!ev.target) return;
+      if (ev.target.closest('#ve-resource-id, #ve-api-key, #ve-app-id, #ve-access-token')) {
         formDirty = true;
         syncDraftFromDom();
         if (ev.target.id === 've-resource-id') {
@@ -7467,6 +7774,11 @@
             btn.classList.toggle('is-active', btn.dataset.vePreset === curRid);
           });
         }
+        return;
+      }
+      if (ev.target.closest('#ve-volc-ak, #ve-volc-sk, #ve-volc-project')) {
+        quotaFormDirty = true;
+        syncDraftFromDom();
       }
     });
 
@@ -7504,12 +7816,27 @@
       }
       if (ev.target.closest('#btn-ve-clear')) {
         handleSaveConfig(true);
+        return;
+      }
+      if (ev.target.closest('#btn-ve-quota-save')) {
+        handleSaveQuotaConfig();
+        return;
+      }
+      if (ev.target.closest('#btn-ve-quota-refresh')) {
+        handleRefreshQuota();
+        return;
+      }
+      if (ev.target.closest('#btn-ve-quota-clear')) {
+        handleClearQuotaConfig();
       }
     });
 
     renderBody();
     openModal(wrap, { maxWidth: '540px' });
     loadServerConfig();
+    loadDoubaoQuota().then(() => {
+      if (wrap.isConnected) renderBody();
+    }).catch(() => {});
   }
   function openDiffModal(files, initialPath = '', opts = {}) {
     const list = Array.isArray(files) ? files : [];
@@ -9728,6 +10055,7 @@
     syncComposerPlaceholder();
     syncMobileComposerUi();
     syncVoiceEngineUi();
+    if (isAiHubEmbed() && getVoiceEnginePref() === 'doubao') loadDoubaoQuota();
 
     bindLoginEvents();
     bindSidebarEvents();

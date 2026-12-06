@@ -860,3 +860,267 @@ test('豆包实时识别防重、增量切分与手写打断: 覆盖 lastApplied
   for (const fn of listeners.get('compositionstart') || []) fn();
   assert.deepEqual(cancelCalls, [{ silent: true }, { silent: true }]);
 });
+
+test('火山官方额度展示与 IAM AK/SK 设置弹窗交互: 覆盖副标题余量、缓存去重、保存/试查/清空', async () => {
+  for (const token of ['.voice-quota-card', '.voice-quota-main', '.voice-quota-meta']) {
+    assert.ok(css.includes(token), `studio.css 缺少 ${token}`);
+  }
+  for (const sym of [
+    'function loadDoubaoQuota(',
+    '/ai/api/asr/quota',
+    've-volc-ak',
+    've-volc-sk',
+    've-volc-project',
+    'btn-ve-quota-save',
+    'btn-ve-quota-refresh',
+    'btn-ve-quota-clear',
+    'clearVolcIam',
+  ]) {
+    assert.ok(appJs.includes(sym), `studio-app.js 缺少 ${sym}`);
+  }
+  assert.doesNotMatch(appJs, /apiFetch\(\s*[^)]*\/ai\/api\/asr/);
+  assert.doesNotMatch(appJs, /withBase\(\s*['"`]\/ai\/api\/asr/);
+
+  const store = new Map([['agy_voice_engine', 'doubao']]);
+  const subEl = { textContent: '' };
+  const fetchCalls = [];
+  let mockQuotaGet = {
+    ok: true,
+    configured: true,
+    found: true,
+    resourceId: 'volc.seedasr.sauc.duration',
+    projectName: 'default',
+    shortLabel: '剩 19.98h',
+    detailLabel: '剩余 19.98 / 20.00 小时 · 有效期至 2027-06-06',
+    packCount: 1,
+  };
+  let mockConfigGet = {
+    ok: true,
+    doubao: {
+      configured: true,
+      authMode: 'apikey',
+      resourceId: 'volc.seedasr.sauc.duration',
+      mode: 'stream',
+      apiKeyMask: 'ak_***89',
+      quotaConfigured: false,
+      volcAccessKeyIdMask: '',
+      volcSecretAccessKeyMask: '',
+      volcProjectName: 'default',
+    },
+    local: { configured: true },
+  };
+
+  const S = {
+    voice: {
+      doubaoQuota: null,
+      doubaoQuotaLoading: false,
+      doubaoQuotaFetchedAt: 0,
+      doubaoQuotaPromise: null,
+    },
+  };
+
+  const fns = [
+    'lsGet',
+    'lsSet',
+    'getNativeAsrBridge',
+    'getVoiceEnginePref',
+    'setVoiceEnginePref',
+    'getWebSpeechRecognitionCtor',
+    'getNativeAsrPlatform',
+    'loadDoubaoQuota',
+    'getVoiceEngineDisplayLabel',
+    'syncVoiceEngineUi',
+    'openVoiceEngineModal',
+  ].map(name => extractFunctionSource(appJs, name)).join('\n');
+
+  const inputMap = new Map();
+  let lastWrap = null;
+  function makeFakeElement() {
+    const listeners = new Map();
+    let htmlStr = '';
+    const el = {
+      isConnected: true,
+      scrollTop: 0,
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      async dispatch(evName, target) {
+        for (const fn of listeners.get(evName) || []) {
+          await fn({ target });
+        }
+      },
+      querySelector(sel) {
+        if (sel === '.modal-body') return { scrollTop: 0 };
+        if (sel.startsWith('#ve-')) {
+          const id = sel.slice(1);
+          if (!inputMap.has(id)) inputMap.set(id, { id, value: id === 've-volc-project' ? 'default' : '' });
+          return inputMap.get(id);
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+      get innerHTML() { return htmlStr; },
+      set innerHTML(v) {
+        htmlStr = String(v);
+        const ridMatch = /id="ve-resource-id"[^>]*value="([^"]*)"/.exec(htmlStr);
+        if (ridMatch) inputMap.set('ve-resource-id', { id: 've-resource-id', value: ridMatch[1] });
+        const projMatch = /id="ve-volc-project"[^>]*value="([^"]*)"/.exec(htmlStr);
+        if (projMatch) inputMap.set('ve-volc-project', { id: 've-volc-project', value: projMatch[1] });
+      },
+    };
+    lastWrap = el;
+    return el;
+  }
+
+  const fakeTarget = selector => ({
+    id: selector.startsWith('#') ? selector.slice(1) : '',
+    closest(sel) {
+      return sel.split(',').map(s => s.trim()).includes(selector) ? this : null;
+    },
+  });
+
+  const ctx = {
+    VOICE_ENGINE_STORAGE_KEY: 'agy_voice_engine',
+    DOUBAO_ASR_PRESETS: [{ id: 'volc.seedasr.sauc.duration', label: '豆包流式 2.0（推荐）' }],
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+    },
+    window: { top: null },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    document: { createElement: () => makeFakeElement() },
+    S,
+    $: id => (id === 'mobile-more-voice-sub' ? subEl : null),
+    esc: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    isAiHubEmbed: () => true,
+    isReadonly: () => false,
+    closeSlashMenu: () => {},
+    openModal: () => {},
+    fetch: async (url, init = {}) => {
+      const method = (init && init.method) || 'GET';
+      const body = init && init.body ? JSON.parse(init.body) : null;
+      fetchCalls.push({ url, method, body });
+      if (url === '/ai/api/asr/config' && method === 'GET') {
+        return { ok: true, status: 200, text: async () => JSON.stringify(mockConfigGet) };
+      }
+      if (url === '/ai/api/asr/config' && method === 'POST') {
+        if (body && body.clearVolcIam) {
+          mockConfigGet.doubao.quotaConfigured = false;
+          mockConfigGet.doubao.volcAccessKeyIdMask = '';
+          mockConfigGet.doubao.volcSecretAccessKeyMask = '';
+          mockQuotaGet = { ok: true, configured: false, found: false, message: '未配置火山 IAM AK/SK' };
+        } else {
+          if (body && body.volcAccessKeyId) {
+            mockConfigGet.doubao.quotaConfigured = true;
+            mockConfigGet.doubao.volcAccessKeyIdMask = 'AKLT***12';
+          }
+          if (body && body.volcSecretAccessKey) {
+            mockConfigGet.doubao.volcSecretAccessKeyMask = 'sk***99';
+          }
+          if (body && body.volcProjectName) {
+            mockConfigGet.doubao.volcProjectName = body.volcProjectName;
+          }
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify(mockConfigGet) };
+      }
+      if (url === '/ai/api/asr/quota' || url === '/ai/api/asr/quota?refresh=1') {
+        if (method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              ok: true,
+              configured: true,
+              found: true,
+              resourceId: 'volc.seedasr.sauc.duration',
+              projectName: (body && body.volcProjectName) || 'default',
+              shortLabel: '剩 12h',
+              detailLabel: '剩余 12.00 / 20.00 小时',
+            }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify(mockQuotaGet) };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+    Date,
+    String,
+    Boolean,
+    Promise,
+  };
+  ctx.window.top = ctx.window;
+
+  const api = vm.runInNewContext(
+    `${fns}\n({ loadDoubaoQuota, syncVoiceEngineUi, getVoiceEngineDisplayLabel, openVoiceEngineModal })`,
+    ctx
+  );
+
+  // 1. 未查到/未配置时仅展示基础名称
+  api.syncVoiceEngineUi();
+  assert.equal(subEl.textContent, '豆包火山引擎');
+
+  // 2. 拉取额度后自动拼接余量并在 60s 内走缓存
+  await api.loadDoubaoQuota();
+  assert.equal(subEl.textContent, '豆包火山引擎 · 剩 19.98h');
+  const firstQuotaCalls = fetchCalls.filter(c => c.url.startsWith('/ai/api/asr/quota')).length;
+  assert.equal(firstQuotaCalls, 1);
+  await api.loadDoubaoQuota();
+  assert.equal(fetchCalls.filter(c => c.url.startsWith('/ai/api/asr/quota')).length, 1);
+
+  // 3. 额度未找到或未配置时不显示余量后缀
+  mockQuotaGet = { ok: true, configured: false, found: false };
+  await api.loadDoubaoQuota({ force: true });
+  assert.equal(subEl.textContent, '豆包火山引擎');
+  assert.ok(fetchCalls.some(c => c.url === '/ai/api/asr/quota?refresh=1'));
+
+  // 4. 打开弹窗：保存 AK/SK -> 试查 -> 清空 AK/SK
+  mockQuotaGet = {
+    ok: true,
+    configured: true,
+    found: true,
+    resourceId: 'volc.seedasr.sauc.duration',
+    projectName: 'voice-proj',
+    shortLabel: '剩 19.5h',
+    detailLabel: '剩余 19.50 / 20.00 小时 · 有效期至 2027-06-06',
+    packCount: 2,
+  };
+  api.openVoiceEngineModal();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(lastWrap.innerHTML.includes('官方额度查询（火山 IAM AK/SK）'));
+  assert.ok(lastWrap.innerHTML.includes('btn-ve-quota-save'));
+  assert.ok(lastWrap.innerHTML.includes('btn-ve-quota-refresh'));
+
+  // 填写 AK/SK 并点击保存并查额度
+  inputMap.set('ve-volc-ak', { id: 've-volc-ak', value: 'AKLT_TEST_1234' });
+  inputMap.set('ve-volc-sk', { id: 've-volc-sk', value: 'SK_TEST_5678' });
+  inputMap.set('ve-volc-project', { id: 've-volc-project', value: 'voice-proj' });
+  await lastWrap.dispatch('click', fakeTarget('#btn-ve-quota-save'));
+  await new Promise(r => setTimeout(r, 10));
+
+  const saveCfgCall = fetchCalls.find(c => c.url === '/ai/api/asr/config' && c.method === 'POST' && c.body && c.body.volcAccessKeyId === 'AKLT_TEST_1234');
+  assert.ok(saveCfgCall, '应提交火山 IAM AK/SK 到 /ai/api/asr/config');
+  assert.equal(saveCfgCall.body.volcSecretAccessKey, 'SK_TEST_5678');
+  assert.equal(saveCfgCall.body.volcProjectName, 'voice-proj');
+  assert.equal(subEl.textContent, '豆包火山引擎 · 剩 19.5h');
+  assert.ok(lastWrap.innerHTML.includes('剩余 19.50 / 20.00 小时 · 有效期至 2027-06-06'));
+  assert.ok(lastWrap.innerHTML.includes('btn-ve-quota-clear'), '已配置 AK/SK 后应展示清空按钮');
+
+  // 填写临时未保存 AK 后点击刷新额度应走 POST /ai/api/asr/quota 试查
+  inputMap.set('ve-volc-ak', { id: 've-volc-ak', value: 'AKLT_OVERRIDE' });
+  inputMap.set('ve-volc-sk', { id: 've-volc-sk', value: '' });
+  await lastWrap.dispatch('click', fakeTarget('#btn-ve-quota-refresh'));
+  await new Promise(r => setTimeout(r, 10));
+  const testQuotaCall = fetchCalls.find(c => c.url === '/ai/api/asr/quota' && c.method === 'POST');
+  assert.ok(testQuotaCall, '填写未保存 AK/SK 时刷新应 POST /ai/api/asr/quota 试查');
+  assert.equal(testQuotaCall.body.volcAccessKeyId, 'AKLT_OVERRIDE');
+  assert.equal(subEl.textContent, '豆包火山引擎 · 剩 12h');
+
+  // 点击清空 AK/SK 应发送 clearVolcIam: true 并清空额度状态
+  await lastWrap.dispatch('click', fakeTarget('#btn-ve-quota-clear'));
+  await new Promise(r => setTimeout(r, 10));
+  const clearCall = fetchCalls.find(c => c.url === '/ai/api/asr/config' && c.method === 'POST' && c.body && c.body.clearVolcIam === true);
+  assert.ok(clearCall, '清空应发送 { clearVolcIam: true }');
+  assert.equal(S.voice.doubaoQuota, null);
+  assert.equal(subEl.textContent, '豆包火山引擎');
+});
