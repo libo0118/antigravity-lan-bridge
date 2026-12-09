@@ -5416,19 +5416,40 @@ async function respondAsk(cfg, approvalId, answers, opts = {}) {
   const preferReply = stepDone || opts.mode === 'reply';
 
   if (!preferReply) {
+    const stepInfo = (step && step.metadata && step.metadata.sourceTrajectoryStepInfo && typeof step.metadata.sourceTrajectoryStepInfo === 'object')
+      ? step.metadata.sourceTrajectoryStepInfo
+      : null;
+    let trajectoryId = String((stepInfo && stepInfo.trajectoryId) || '').trim();
+    const targetStepIndex = (stepInfo && Number.isInteger(stepInfo.stepIndex) && stepInfo.stepIndex >= 0)
+      ? stepInfo.stepIndex
+      : stepIndex;
+    if (!trajectoryId) {
+      try {
+        const all = await lsRpc(cfg, 'GetAllCascadeTrajectories', {});
+        const summary = all && all.trajectorySummaries && all.trajectorySummaries[cascadeId];
+        if (summary && typeof summary.trajectoryId === 'string' && summary.trajectoryId.trim()) {
+          trajectoryId = summary.trajectoryId.trim();
+        }
+      } catch { /* ignore */ }
+    }
+    if (!trajectoryId) trajectoryId = cascadeId;
     try {
       await lsRpc(cfg, 'HandleCascadeUserInteraction', {
         cascadeId,
-        interaction: { trajectoryId: cascadeId, stepIndex, interaction: { askQuestion: { responses, cancelled: false } } },
+        interaction: {
+          trajectoryId,
+          stepIndex: targetStepIndex,
+          askQuestion: { responses, cancelled: false },
+        },
       });
       invalidateTrajCache();
-      log(`已原生回答 ${cascadeId} 第 ${stepIndex} 步的 ${answeredCount}/${responses.length} 个问题`);
+      log(`已原生回答 ${cascadeId} 第 ${targetStepIndex} 步的 ${answeredCount}/${responses.length} 个问题（trajectory=${trajectoryId}）`);
       return { status: 'ok', mode: 'native', answered: answeredCount, total: responses.length };
     } catch (e) {
       const msg = String((e && e.message) || '');
       const canFallback = /input not registered|not found|already|completed|expired|no pending|invalid|precondition|unsupported|not an? ask/i.test(msg);
       if (!canFallback || opts.allowFallback === false) throw e;
-      log(`原生回答 ${cascadeId}#${stepIndex} 不可用（${msg}），自动回退为结构化回复消息`);
+      log(`原生回答 ${cascadeId}#${targetStepIndex} 不可用（${msg}），自动回退为结构化回复消息`);
     }
   }
 

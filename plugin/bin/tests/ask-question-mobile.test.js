@@ -278,12 +278,19 @@ test('respondAsk: 原生提交、input not registered 降级与 GENERIC(DONE) �
     },
   ];
 
-  // 1) 原生等待成功（含单选 + 自定义补充共存）
+  // 1) 原生等待成功（含单选 + 自定义补充共存；使用真实 trajectoryId 且扁平传递 oneof askQuestion）
   const nativeCalls = [];
   const cfgNative = createMockCfg(async (method, body) => {
     nativeCalls.push({ method, body });
     if (method === 'GetCascadeTrajectorySteps') {
-      return { steps: [{ type: 'CORTEX_STEP_TYPE_ASK_QUESTION', status: 'CORTEX_STEP_STATUS_WAITING', askQuestion: { questions: qs } }] };
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_ASK_QUESTION',
+          status: 'CORTEX_STEP_STATUS_WAITING',
+          metadata: { sourceTrajectoryStepInfo: { trajectoryId: 'traj-real-1', stepIndex: 5, cascadeId: 'cid-1' } },
+          askQuestion: { questions: qs },
+        }],
+      };
     }
     return {};
   });
@@ -295,9 +302,33 @@ test('respondAsk: 原生提交、input not registered 降级与 GENERIC(DONE) �
   assert.equal(rNative.answered, 2);
   const rpcCall = nativeCalls.find(c => c.method === 'HandleCascadeUserInteraction');
   assert.ok(rpcCall);
-  assert.deepEqual(rpcCall.body.interaction.interaction.askQuestion.responses[0].selectedOptionIds, ['a']);
-  assert.equal(rpcCall.body.interaction.interaction.askQuestion.responses[0].writeInResponse, '稍后绑 GitLab');
-  assert.deepEqual(rpcCall.body.interaction.interaction.askQuestion.responses[1].selectedOptionIds, ['0', '1']);
+  assert.equal(rpcCall.body.cascadeId, 'cid-1');
+  assert.equal(rpcCall.body.interaction.trajectoryId, 'traj-real-1');
+  assert.equal(rpcCall.body.interaction.stepIndex, 5);
+  assert.equal(rpcCall.body.interaction.interaction, undefined, 'oneof askQuestion 必须扁平挂载在 interaction 上，禁止双重嵌套');
+  assert.deepEqual(rpcCall.body.interaction.askQuestion.responses[0].selectedOptionIds, ['a']);
+  assert.equal(rpcCall.body.interaction.askQuestion.responses[0].writeInResponse, '稍后绑 GitLab');
+  assert.deepEqual(rpcCall.body.interaction.askQuestion.responses[1].selectedOptionIds, ['0', '1']);
+
+  // 1b) 步骤缺少 sourceTrajectoryStepInfo 时，自动从 GetAllCascadeTrajectories 摘要读取 trajectoryId
+  const summaryCalls = [];
+  const cfgSummaryTraj = createMockCfg(async (method, body) => {
+    summaryCalls.push({ method, body });
+    if (method === 'GetCascadeTrajectorySteps') {
+      return { steps: [{ type: 'CORTEX_STEP_TYPE_ASK_QUESTION', status: 'CORTEX_STEP_STATUS_WAITING', askQuestion: { questions: qs } }] };
+    }
+    if (method === 'GetAllCascadeTrajectories') {
+      return { trajectorySummaries: { 'cid-1b': { trajectoryId: 'traj-from-summary' } } };
+    }
+    return {};
+  });
+  const rSummary = await respondAsk(cfgSummaryTraj, 'cid-1b|9', {
+    q0: '/home/libo/work/agv-panel',
+  }, { expectedCascadeId: 'cid-1b' });
+  assert.equal(rSummary.mode, 'native');
+  const sumRpc = summaryCalls.find(c => c.method === 'HandleCascadeUserInteraction');
+  assert.equal(sumRpc.body.interaction.trajectoryId, 'traj-from-summary');
+  assert.equal(sumRpc.body.interaction.stepIndex, 9);
 
   // 2) 原生报 input not registered -> 自动回退 SendUserCascadeMessage
   const fbCalls = [];
