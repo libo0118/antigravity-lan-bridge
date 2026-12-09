@@ -1868,9 +1868,13 @@ function applyPermission(conf, mode) {
   const perm = tf.permissionConfig || (tf.permissionConfig = {});
   perm.effectivePermissionPreset = p.preset;
   if (typeof p.sandbox === 'boolean') tf.enableTerminalSandbox = p.sandbox;
-  tf.autoAllowAllInteractions = !!p.allowAll;
+  // 始终保持 autoAllowAllInteractions = false（与桌面端 Turbo 一致）：
+  // 命令/文件自动放行已由 effectivePermissionPreset + autoExecutionPolicy + effectiveGrants 生效，
+  // 设为 true 会导致 ask_question 被 LS 在毫秒级直接空答跳过，用户无法作答。
+  tf.autoAllowAllInteractions = false;
   const rc = tf.runCommand || (tf.runCommand = {});
   rc.forceDisable = mode === 'read-only';
+  if (typeof p.sandbox === 'boolean') rc.enableTerminalSandbox = p.sandbox;
   rc.autoCommandConfig = rc.autoCommandConfig || {};
   rc.autoCommandConfig.autoExecutionPolicy = p.auto;
   // 老的 deny 规则会盖过新预设，按档位就地修正（只动 command 相关项）
@@ -7023,6 +7027,7 @@ module.exports = {
   getLS,
   resetLsCacheForTest,
   readHostDefaultPermissionMode,
+  applyPermission,
   syncConversationPermissionPreset,
   setConversationPinned,
   sanitizeUploadFilename,

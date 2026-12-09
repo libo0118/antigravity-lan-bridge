@@ -428,6 +428,27 @@ test('respondAsk: 原生提交、input not registered 降级与 GENERIC(DONE) �
   assert.equal(formatAskAnswersMessage(singleBuilt.map(x => x.summary)), '仓库位置？：/home/libo/work/agv-panel');
 });
 
+test('applyPermission: 极速模式(full-access) 放行命令与关闭沙箱，但保持 autoAllowAllInteractions=false 避免空答跳过 ask_question', () => {
+  const { applyPermission } = require('../agy-bridge');
+  const conf = {
+    plannerConfig: {
+      toolConfig: {
+        autoAllowAllInteractions: true,
+        runCommand: { enableTerminalSandbox: true, autoCommandConfig: {} },
+        permissionConfig: { effectiveGrants: { allow: ['read_file(*)'], deny: ['command(*)'] } },
+      },
+    },
+  };
+  applyPermission(conf, 'full-access');
+  const tc = conf.plannerConfig.toolConfig;
+  assert.equal(tc.autoAllowAllInteractions, false);
+  assert.equal(tc.permissionConfig.effectivePermissionPreset, 'AGENT_PERMISSION_PRESET_TURBO');
+  assert.equal(tc.runCommand.autoCommandConfig.autoExecutionPolicy, 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER');
+  assert.equal(tc.runCommand.enableTerminalSandbox, false);
+  assert.ok(tc.permissionConfig.effectiveGrants.allow.includes('command(*)'));
+  assert.ok(tc.permissionConfig.effectiveGrants.allow.includes('unsandboxed(*)'));
+});
+
 test('studio-app.js 与 studio.css: 移动端选项卡片支持滚动上限、折叠、原地选中与推荐标签', () => {
   const css = fs.readFileSync(path.join(WEB_DIR, 'studio.css'), 'utf8');
   const appJs = fs.readFileSync(path.join(WEB_DIR, 'studio-app.js'), 'utf8');
