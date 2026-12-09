@@ -449,12 +449,20 @@ test('studio-app.js 与 studio.css: 移动端选项卡片支持滚动上限、�
     'function getVisiblePendingInteractions(',
     'function formatAskOptionLabelHtml(',
     'function syncInteractionCardUi(',
+    'function setInteractionStep(',
     'data-toggle-inter-collapse',
     'data-dismiss-inter',
+    'data-ask-step-prev',
+    'data-ask-step-next',
+    'data-ask-step-goto',
+    'ask-stepper',
     '已按所选选项发送回复',
   ]) {
     assert.ok(appJs.includes(sym), `studio-app.js 缺少 ${sym}`);
   }
+  assert.match(css, /\.ask-stepper\s*\{/);
+  assert.match(css, /\.ask-step-pill\.is-answered\s+\.ask-step-dot\s*\{/);
+  assert.match(css, /\.ask-actions\.is-wizard\s*\{/);
 
   // 点击选项按钮走原地更新 syncInteractionCardUi，而不是销毁重建整个 dock
   const clickIdx = appJs.indexOf("const optBtn = ev.target.closest('[data-inter-id][data-qkey][data-val]');");

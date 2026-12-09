@@ -4193,9 +4193,18 @@
   }
   function getInteractionDraft(interId) {
     if (!S.interactionDrafts.has(interId)) {
-      S.interactionDrafts.set(interId, { selected: {}, custom: {}, submitting: false, error: '' });
+      S.interactionDrafts.set(interId, { selected: {}, custom: {}, stepIdx: 0, submitting: false, error: '' });
     }
-    return S.interactionDrafts.get(interId);
+    const d = S.interactionDrafts.get(interId);
+    if (!Number.isInteger(d.stepIdx) || d.stepIdx < 0) d.stepIdx = 0;
+    return d;
+  }
+
+  function isDraftQuestionAnswered(q, qi, draft) {
+    const qKey = (q && q.id) || `q${qi}`;
+    const picked = Array.isArray(draft.selected[qKey]) ? draft.selected[qKey] : [];
+    const custom = String(draft.custom[qKey] || '').trim();
+    return picked.length > 0 || custom.length > 0;
   }
 
   function getVisiblePendingInteractions(thread) {
@@ -4255,17 +4264,71 @@
     });
 
     const { answered, total } = countDraftAnswered(inter, draft);
+    const qs = Array.isArray(inter.questions) ? inter.questions : [];
+    const maxIdx = Math.max(0, qs.length - 1);
+    const curIdx = Math.min(Math.max(0, Number(draft.stepIdx) || 0), maxIdx);
+    draft.stepIdx = curIdx;
+
     const prog = card.querySelector(`[data-inter-progress="${CSS.escape(interId)}"]`);
-    if (prog) prog.textContent = total > 0 ? `已选 ${answered}/${total}` : '';
-    const subBtn = card.querySelector(`[data-submit-inter="${CSS.escape(interId)}"]`);
-    if (subBtn && !draft.submitting) {
-      subBtn.textContent = formatAskSubmitLabel(inter, draft, ro);
+    if (prog) {
+      prog.textContent = total > 1 ? `第 ${curIdx + 1}/${total} 题 · 已选 ${answered}/${total}` : (total > 0 ? `已选 ${answered}/${total}` : '');
+    }
+
+    if (total > 1) {
+      card.querySelectorAll('.ask-q-block[data-qidx]').forEach(blk => {
+        const idx = Number(blk.dataset.qidx);
+        const active = idx === curIdx;
+        blk.hidden = !active;
+        blk.classList.toggle('is-active', active);
+      });
+      card.querySelectorAll('.ask-step-pill[data-step-idx]').forEach(pill => {
+        const idx = Number(pill.dataset.stepIdx);
+        const active = idx === curIdx;
+        const done = Boolean(qs[idx] && isDraftQuestionAnswered(qs[idx], idx, draft));
+        pill.classList.toggle('is-active', active);
+        pill.classList.toggle('is-answered', done);
+        pill.setAttribute('aria-current', active ? 'step' : 'false');
+      });
+      const prevBtn = card.querySelector(`[data-ask-step-prev="${CSS.escape(interId)}"]`);
+      const nextBtn = card.querySelector(`[data-ask-step-next="${CSS.escape(interId)}"]`);
+      const isLast = curIdx >= maxIdx;
+      if (prevBtn) prevBtn.disabled = curIdx <= 0 || draft.submitting;
+      if (nextBtn) {
+        nextBtn.hidden = isLast;
+        nextBtn.disabled = draft.submitting;
+      }
+      const subBtn = card.querySelector(`[data-submit-inter="${CSS.escape(interId)}"]`);
+      if (subBtn) {
+        subBtn.hidden = !isLast;
+        if (!draft.submitting) subBtn.textContent = formatAskSubmitLabel(inter, draft, ro);
+      }
+    } else {
+      const subBtn = card.querySelector(`[data-submit-inter="${CSS.escape(interId)}"]`);
+      if (subBtn && !draft.submitting) {
+        subBtn.textContent = formatAskSubmitLabel(inter, draft, ro);
+      }
     }
     if (draft.error && answered > 0) {
       draft.error = '';
       const errEl = card.querySelector(`[data-inter-err="${CSS.escape(interId)}"]`);
       if (errEl) errEl.textContent = '';
     }
+  }
+
+  function setInteractionStep(interId, nextIdx) {
+    if (!S.thread) return;
+    const inter = getVisiblePendingInteractions(S.thread).find(x => x.id === interId);
+    if (!inter) return;
+    const qs = Array.isArray(inter.questions) ? inter.questions : [];
+    if (qs.length <= 1) return;
+    const draft = getInteractionDraft(interId);
+    const clamped = Math.min(Math.max(0, Number(nextIdx) || 0), qs.length - 1);
+    if (draft.stepIdx === clamped) return;
+    draft.stepIdx = clamped;
+    syncInteractionCardUi(interId);
+    const dock = $('interaction-dock');
+    const body = dock && dock.querySelector(`.ask-card-body[data-inter-body="${CSS.escape(interId)}"]`);
+    if (body) body.scrollTop = 0;
   }
 
   function renderInteractionDock(thread) {
@@ -4305,12 +4368,18 @@
       const isReply = inter.mode === 'reply';
       const collapsed = S.collapsedInteractions.has(inter.id);
       const { answered, total } = countDraftAnswered(inter, draft);
+      const maxIdx = Math.max(0, qs.length - 1);
+      const curIdx = Math.min(Math.max(0, Number(draft.stepIdx) || 0), maxIdx);
+      draft.stepIdx = curIdx;
+      const isWizard = total > 1;
+      const isLastStep = curIdx >= maxIdx;
       const titleText = isReply ? '待选择回复' : '等待你的决策';
+      const progText = isWizard ? `第 ${curIdx + 1}/${total} 题 · 已选 ${answered}/${total}` : `已选 ${answered}/${total}`;
 
       const headerHtml = `<div class="ask-card-header">` +
         `<div class="ask-card-title-wrap">` +
         `<span class="ask-card-title">${esc(titleText)}</span>` +
-        `<span class="ask-progress-pill" data-inter-progress="${esc(inter.id)}">已选 ${answered}/${total}</span>` +
+        `<span class="ask-progress-pill" data-inter-progress="${esc(inter.id)}">${esc(progText)}</span>` +
         `</div>` +
         `<div class="ask-card-head-actions">` +
         `<button class="ask-head-btn" type="button" data-toggle-inter-collapse="${esc(inter.id)}" aria-expanded="${collapsed ? 'false' : 'true'}">${collapsed ? '展开选择' : '收起'}</button>` +
@@ -4323,6 +4392,16 @@
 
       const hintHtml = isReply
         ? `<div class="ask-card-hint">当前权限模式已自动跳过阻塞等待；点选下方选项后，点击提交将自动整理为消息发送。</div>`
+        : '';
+
+      const stepperHtml = isWizard
+        ? `<div class="ask-stepper" role="tablist" aria-label="问题进度">` +
+            qs.map((q, qi) => {
+              const active = qi === curIdx;
+              const done = isDraftQuestionAnswered(q, qi, draft);
+              return `<button class="ask-step-pill${active ? ' is-active' : ''}${done ? ' is-answered' : ''}" type="button" data-ask-step-goto="${esc(inter.id)}" data-step-idx="${qi}" aria-current="${active ? 'step' : 'false'}" title="跳到第 ${qi + 1} 题"><span class="ask-step-dot" aria-hidden="true"></span><span>第 ${qi + 1} 题</span></button>`;
+            }).join('') +
+          `</div>`
         : '';
 
       const qHtml = qs.map((q, qi) => {
@@ -4346,7 +4425,8 @@
             (desc ? `<span class="ask-opt-desc">${esc(desc)}</span>` : '') +
             `</span></button>`;
         }).join('');
-        return `<div class="ask-q-block" data-qkey="${esc(qKey)}">` +
+        const isCurrent = !isWizard || qi === curIdx;
+        return `<div class="ask-q-block${isCurrent ? ' is-active' : ''}" data-qkey="${esc(qKey)}" data-qidx="${qi}"${isCurrent ? '' : ' hidden'}>` +
           `<div class="ask-q-label"><span class="ask-q-num">${qi + 1}.</span><span>${esc(q.question || `问题 ${qi + 1}`)}</span>` +
           (q.multiSelect ? `<span class="ask-q-tag">多选</span>` : '') +
           `</div>` +
@@ -4355,14 +4435,26 @@
           `</div>`;
       }).join('');
 
-      return `<div class="ask-card${isReply ? ' is-reply-mode' : ''}" data-inter-card="${esc(inter.id)}">` +
+      const actionsHtml = isWizard
+        ? `<div class="ask-actions is-wizard">` +
+            `<button class="ask-nav-btn" type="button" data-ask-step-prev="${esc(inter.id)}"${(curIdx <= 0 || draft.submitting) ? ' disabled' : ''}>← 上一题</button>` +
+            `<div class="ask-actions-right">` +
+              `<button class="btn-primary ask-nav-next" type="button" data-ask-step-next="${esc(inter.id)}"${isLastStep ? ' hidden' : ''}${draft.submitting ? ' disabled' : ''}>下一题 →</button>` +
+              `<button class="btn-primary" type="button" data-submit-inter="${esc(inter.id)}"${isLastStep ? '' : ' hidden'}${(draft.submitting || ro) ? ' disabled' : ''}${ro ? ' title="只读模式不可提交"' : ''}>${esc(formatAskSubmitLabel(inter, draft, ro))}</button>` +
+            `</div>` +
+          `</div>`
+        : `<div class="ask-actions">` +
+            `<button class="btn-primary" type="button" data-submit-inter="${esc(inter.id)}"${(draft.submitting || ro) ? ' disabled' : ''}${ro ? ' title="只读模式不可提交"' : ''}>${esc(formatAskSubmitLabel(inter, draft, ro))}</button>` +
+          `</div>`;
+
+      return `<div class="ask-card${isReply ? ' is-reply-mode' : ''}${isWizard ? ' is-wizard' : ''}" data-inter-card="${esc(inter.id)}">` +
         headerHtml +
+        stepperHtml +
         `<div class="ask-card-body" data-inter-body="${esc(inter.id)}">${hintHtml}${qHtml}</div>` +
         `<div class="ask-card-footer">` +
         `<div class="ask-err" data-inter-err="${esc(inter.id)}">${draft.error ? esc(draft.error) : ''}</div>` +
-        `<div class="ask-actions">` +
-        `<button class="btn-primary" type="button" data-submit-inter="${esc(inter.id)}"${(draft.submitting || ro) ? ' disabled' : ''}${ro ? ' title="只读模式不可提交"' : ''}>${esc(formatAskSubmitLabel(inter, draft, ro))}</button>` +
-        `</div></div></div>`;
+        actionsHtml +
+        `</div></div>`;
     }).join('');
 
     dock.querySelectorAll('.ask-card-body[data-inter-body]').forEach(el => {
@@ -9412,6 +9504,25 @@
           delete dock.dataset.sig;
           if (S.thread) syncThreadHeaderAndControls(S.thread, false);
           else renderInteractionDock(null);
+          return;
+        }
+        const prevStepBtn = ev.target.closest('[data-ask-step-prev]');
+        if (prevStepBtn) {
+          const id = prevStepBtn.dataset.askStepPrev;
+          const draft = getInteractionDraft(id);
+          setInteractionStep(id, (Number(draft.stepIdx) || 0) - 1);
+          return;
+        }
+        const nextStepBtn = ev.target.closest('[data-ask-step-next]');
+        if (nextStepBtn) {
+          const id = nextStepBtn.dataset.askStepNext;
+          const draft = getInteractionDraft(id);
+          setInteractionStep(id, (Number(draft.stepIdx) || 0) + 1);
+          return;
+        }
+        const gotoStepBtn = ev.target.closest('[data-ask-step-goto]');
+        if (gotoStepBtn) {
+          setInteractionStep(gotoStepBtn.dataset.askStepGoto, Number(gotoStepBtn.dataset.stepIdx) || 0);
           return;
         }
         if (isReadonly()) return;
