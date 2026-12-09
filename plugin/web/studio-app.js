@@ -5382,6 +5382,12 @@
   function closeModal() {
     const root = $('modal-root');
     if (root) {
+      root.querySelectorAll('.doc-preview-modal').forEach(m => {
+        if (typeof m._cleanupHtmlPreview === 'function') {
+          try { m._cleanupHtmlPreview(); } catch {}
+          m._cleanupHtmlPreview = null;
+        }
+      });
       root.querySelectorAll('video, audio').forEach(m => {
         try { m.pause(); m.removeAttribute('src'); m.load(); } catch {}
       });
@@ -5594,6 +5600,10 @@
       bodyEl.querySelectorAll('video, audio').forEach(m => {
         try { m.pause(); m.removeAttribute('src'); m.load(); } catch {}
       });
+      if (typeof modal._cleanupHtmlPreview === 'function') {
+        try { modal._cleanupHtmlPreview(); } catch {}
+        modal._cleanupHtmlPreview = null;
+      }
     };
 
     const updateModeButtons = () => {
@@ -5712,6 +5722,16 @@
       if (cur.kind === 'html') {
         const wrap = document.createElement('div');
         wrap.className = 'doc-preview-iframe-wrap';
+
+        const vpBox = document.createElement('div');
+        vpBox.className = 'doc-html-viewport';
+
+        const stage = document.createElement('div');
+        stage.className = 'doc-html-stage';
+
+        const sizer = document.createElement('div');
+        sizer.className = 'doc-html-sizer';
+
         const iframe = document.createElement('iframe');
         iframe.className = 'doc-preview-iframe';
         iframe.title = cur.name || 'HTML 在线预览';
@@ -5724,9 +5744,334 @@
           iframe.setAttribute('referrerpolicy', 'no-referrer');
           iframe.srcdoc = rawText;
         }
-        wrap.appendChild(iframe);
+        sizer.appendChild(iframe);
+        stage.appendChild(sizer);
+
+        const panOverlay = document.createElement('div');
+        panOverlay.className = 'doc-html-pan-overlay';
+        panOverlay.hidden = true;
+        vpBox.appendChild(stage);
+        vpBox.appendChild(panOverlay);
+
+        const htmlBar = document.createElement('div');
+        htmlBar.className = 'doc-html-bar';
+        htmlBar.innerHTML =
+          '<button type="button" class="doc-html-chip" data-html-vp title="切换虚拟视口宽度">自适应</button>' +
+          '<div class="doc-html-zoom">' +
+            '<button type="button" class="doc-html-zbtn" data-html-zoom="out" aria-label="缩小">−</button>' +
+            '<button type="button" class="doc-html-zpct" data-html-zoom="fit" title="点击恢复适合屏幕">100%</button>' +
+            '<button type="button" class="doc-html-zbtn" data-html-zoom="in" aria-label="放大">+</button>' +
+          '</div>' +
+          '<button type="button" class="doc-html-chip" data-html-pan aria-pressed="false" title="开启后单指拖动平移页面，关闭可点击页面内按钮">移动</button>';
+
+        wrap.appendChild(vpBox);
+        wrap.appendChild(htmlBar);
         bodyEl.innerHTML = '';
         bodyEl.appendChild(wrap);
+
+        const vpBtn = htmlBar.querySelector('[data-html-vp]');
+        const zoomOutBtn = htmlBar.querySelector('[data-html-zoom="out"]');
+        const zoomFitBtn = htmlBar.querySelector('[data-html-zoom="fit"]');
+        const zoomInBtn = htmlBar.querySelector('[data-html-zoom="in"]');
+        const panBtn = htmlBar.querySelector('[data-html-pan]');
+
+        const MIN_SCALE = 0.2;
+        const MAX_SCALE = 2.5;
+        const VP_LABELS = { auto: '自适应', desktop: '桌面 1440', tablet: '平板 1024' };
+        let vpMode = 'auto';
+        let userPickedVp = false;
+        let fitLocked = true;
+        let scale = 1;
+        let virtualW = 0;
+        let virtualH = 0;
+        let panMode = false;
+        let settleTimers = [];
+
+        const clampScale = (v) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(v * 1000) / 1000));
+
+        const getVirtualWidth = () => {
+          const sw = Math.max(280, stage.clientWidth || vpBox.clientWidth || 360);
+          if (vpMode === 'desktop') return 1440;
+          if (vpMode === 'tablet') return 1024;
+          return sw;
+        };
+
+        const measureDocHeight = (vw, minH) => {
+          try {
+            const doc = iframe.contentDocument;
+            if (!doc) return minH;
+            const de = doc.documentElement;
+            const bd = doc.body;
+            const h = Math.max(
+              de ? de.scrollHeight : 0,
+              bd ? bd.scrollHeight : 0,
+              minH
+            );
+            return Math.min(Math.max(h, minH), 14000);
+          } catch {
+            return minH;
+          }
+        };
+
+        const applyViewportLayout = ({ keepCenter = false, anchorX = 0.5, anchorY = 0.5, nextScale = null } = {}) => {
+          const sw = Math.max(260, stage.clientWidth || vpBox.clientWidth || 360);
+          const sh = Math.max(260, stage.clientHeight || vpBox.clientHeight || 480);
+          const prevScale = scale;
+          const prevScrollL = stage.scrollLeft;
+          const prevScrollT = stage.scrollTop;
+
+          virtualW = getVirtualWidth();
+          const fitScale = clampScale(vpMode === 'auto' ? 1 : Math.min(1, sw / virtualW));
+          if (nextScale != null) {
+            scale = clampScale(nextScale);
+            fitLocked = Math.abs(scale - fitScale) < 0.015;
+          } else if (fitLocked) {
+            scale = fitScale;
+          } else {
+            scale = clampScale(scale);
+          }
+
+          const isScaled = vpMode !== 'auto' || Math.abs(scale - 1) > 0.01;
+          vpBtn.textContent = VP_LABELS[vpMode] || '自适应';
+          vpBtn.classList.toggle('is-active', vpMode !== 'auto');
+          zoomFitBtn.textContent = `${Math.round(scale * 100)}%`;
+          zoomOutBtn.disabled = scale <= MIN_SCALE + 0.005;
+          zoomInBtn.disabled = scale >= MAX_SCALE - 0.005;
+
+          if (!isScaled) {
+            stage.classList.remove('is-scaled');
+            sizer.style.width = '100%';
+            sizer.style.height = '100%';
+            iframe.style.width = '100%';
+            iframe.style.height = '100%';
+            iframe.style.transform = '';
+            return;
+          }
+
+          stage.classList.add('is-scaled');
+          const minVirtualH = Math.max(Math.ceil(sh / scale), vpMode === 'desktop' ? 900 : 720);
+          iframe.style.width = `${virtualW}px`;
+          iframe.style.transform = `scale(${scale})`;
+          virtualH = measureDocHeight(virtualW, minVirtualH);
+          iframe.style.height = `${virtualH}px`;
+          sizer.style.width = `${Math.ceil(virtualW * scale)}px`;
+          sizer.style.height = `${Math.ceil(virtualH * scale)}px`;
+
+          if (keepCenter && prevScale > 0) {
+            const ratio = scale / prevScale;
+            const focalX = prevScrollL + sw * anchorX;
+            const focalY = prevScrollT + sh * anchorY;
+            stage.scrollLeft = Math.max(0, focalX * ratio - sw * anchorX);
+            stage.scrollTop = Math.max(0, focalY * ratio - sh * anchorY);
+          }
+        };
+
+        const setPanMode = (on) => {
+          panMode = Boolean(on);
+          panOverlay.hidden = !panMode;
+          panBtn.classList.toggle('is-active', panMode);
+          panBtn.setAttribute('aria-pressed', panMode ? 'true' : 'false');
+          panBtn.textContent = panMode ? '移动中' : '移动';
+        };
+
+        const setVpMode = (nextMode, { manual = true } = {}) => {
+          if (manual) userPickedVp = true;
+          vpMode = nextMode;
+          fitLocked = true;
+          applyViewportLayout();
+          stage.scrollLeft = 0;
+          stage.scrollTop = 0;
+          const t = setTimeout(() => applyViewportLayout(), 120);
+          settleTimers.push(t);
+        };
+
+        vpBtn.addEventListener('click', () => {
+          const order = ['auto', 'desktop', 'tablet'];
+          const next = order[(order.indexOf(vpMode) + 1) % order.length];
+          setVpMode(next, { manual: true });
+        });
+
+        zoomOutBtn.addEventListener('click', () => {
+          applyViewportLayout({ keepCenter: true, nextScale: scale / 1.25 });
+        });
+
+        zoomInBtn.addEventListener('click', () => {
+          applyViewportLayout({ keepCenter: true, nextScale: scale * 1.25 });
+        });
+
+        zoomFitBtn.addEventListener('click', () => {
+          fitLocked = true;
+          applyViewportLayout();
+          stage.scrollLeft = 0;
+          stage.scrollTop = 0;
+        });
+
+        panBtn.addEventListener('click', () => {
+          setPanMode(!panMode);
+          if (panMode && vpMode === 'auto' && Math.abs(scale - 1) < 0.01) {
+            showToast('提示：可先点「缩放 +」或切到「桌面 1440」再拖移', 'info', 2200);
+          }
+        });
+
+        // 拖拽平移 + 双指捏合缩放 + 双击放大/还原（覆盖层模式）
+        let dragState = null;
+        let pinchState = null;
+        let lastTapAt = 0;
+
+        const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+        panOverlay.addEventListener('pointerdown', ev => {
+          if (ev.pointerType === 'touch') return;
+          dragState = { x: ev.clientX, y: ev.clientY, sl: stage.scrollLeft, st: stage.scrollTop, pid: ev.pointerId };
+          panOverlay.classList.add('is-dragging');
+          try { panOverlay.setPointerCapture(ev.pointerId); } catch {}
+        });
+        panOverlay.addEventListener('pointermove', ev => {
+          if (!dragState || ev.pointerId !== dragState.pid) return;
+          stage.scrollLeft = dragState.sl - (ev.clientX - dragState.x);
+          stage.scrollTop = dragState.st - (ev.clientY - dragState.y);
+        });
+        const endPointerDrag = () => {
+          dragState = null;
+          panOverlay.classList.remove('is-dragging');
+        };
+        panOverlay.addEventListener('pointerup', endPointerDrag);
+        panOverlay.addEventListener('pointercancel', endPointerDrag);
+
+        const attachPinchAndDrag = (el, { allowSingleDrag = false } = {}) => {
+          let localPinch = null;
+          let localDrag = null;
+          const onTouchStart = (ev) => {
+            if (ev.touches.length === 2) {
+              localDrag = null;
+              const d = touchDist(ev.touches[0], ev.touches[1]);
+              if (d > 10) {
+                const rect = stage.getBoundingClientRect();
+                const mx = ((ev.touches[0].clientX + ev.touches[1].clientX) / 2 - rect.left) / Math.max(1, rect.width);
+                const my = ((ev.touches[0].clientY + ev.touches[1].clientY) / 2 - rect.top) / Math.max(1, rect.height);
+                localPinch = {
+                  dist: d,
+                  startScale: scale,
+                  ax: Math.min(1, Math.max(0, mx)),
+                  ay: Math.min(1, Math.max(0, my)),
+                };
+              }
+            } else if (allowSingleDrag && ev.touches.length === 1) {
+              const now = Date.now();
+              if (now - lastTapAt < 280) {
+                lastTapAt = 0;
+                const sw = Math.max(260, stage.clientWidth || 360);
+                const fitS = clampScale(vpMode === 'auto' ? 1 : Math.min(1, sw / getVirtualWidth()));
+                const targetS = Math.abs(scale - fitS) < 0.08 ? Math.max(1, fitS * 2) : fitS;
+                const rect = stage.getBoundingClientRect();
+                const ax = Math.min(1, Math.max(0, (ev.touches[0].clientX - rect.left) / Math.max(1, rect.width)));
+                const ay = Math.min(1, Math.max(0, (ev.touches[0].clientY - rect.top) / Math.max(1, rect.height)));
+                applyViewportLayout({ keepCenter: true, anchorX: ax, anchorY: ay, nextScale: targetS });
+                ev.preventDefault();
+                return;
+              }
+              lastTapAt = now;
+              localDrag = {
+                x: ev.touches[0].clientX,
+                y: ev.touches[0].clientY,
+                sl: stage.scrollLeft,
+                st: stage.scrollTop,
+              };
+            }
+          };
+          const onTouchMove = (ev) => {
+            if (localPinch && ev.touches.length === 2) {
+              ev.preventDefault();
+              const d = touchDist(ev.touches[0], ev.touches[1]);
+              if (d > 10) {
+                const nextS = localPinch.startScale * (d / localPinch.dist);
+                applyViewportLayout({ keepCenter: true, anchorX: localPinch.ax, anchorY: localPinch.ay, nextScale: nextS });
+              }
+              return;
+            }
+            if (allowSingleDrag && localDrag && ev.touches.length === 1) {
+              ev.preventDefault();
+              stage.scrollLeft = localDrag.sl - (ev.touches[0].clientX - localDrag.x);
+              stage.scrollTop = localDrag.st - (ev.touches[0].clientY - localDrag.y);
+            }
+          };
+          const onTouchEnd = (ev) => {
+            if (ev.touches.length < 2) localPinch = null;
+            if (ev.touches.length === 0) localDrag = null;
+          };
+          el.addEventListener('touchstart', onTouchStart, { passive: false });
+          el.addEventListener('touchmove', onTouchMove, { passive: false });
+          el.addEventListener('touchend', onTouchEnd, { passive: true });
+          el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+          return () => {
+            try {
+              el.removeEventListener('touchstart', onTouchStart);
+              el.removeEventListener('touchmove', onTouchMove);
+              el.removeEventListener('touchend', onTouchEnd);
+              el.removeEventListener('touchcancel', onTouchEnd);
+            } catch {}
+          };
+        };
+
+        const detachOverlayTouch = attachPinchAndDrag(panOverlay, { allowSingleDrag: true });
+        const detachStageTouch = attachPinchAndDrag(stage, { allowSingleDrag: false });
+        let detachInnerTouch = null;
+
+        const onWheelZoom = (ev) => {
+          if (!ev.ctrlKey && !ev.metaKey) return;
+          ev.preventDefault();
+          const factor = ev.deltaY < 0 ? 1.15 : (1 / 1.15);
+          applyViewportLayout({ keepCenter: true, nextScale: scale * factor });
+        };
+        vpBox.addEventListener('wheel', onWheelZoom, { passive: false });
+
+        const inspectLoadedIframe = () => {
+          if (seq !== loadSeq) return;
+          try {
+            const doc = iframe.contentDocument;
+            if (!doc) return;
+            if (detachInnerTouch) { detachInnerTouch(); detachInnerTouch = null; }
+            detachInnerTouch = attachPinchAndDrag(doc, { allowSingleDrag: false });
+            doc.addEventListener('wheel', onWheelZoom, { passive: false });
+            const sw = Math.max(260, stage.clientWidth || vpBox.clientWidth || 360);
+            const docW = Math.max(
+              doc.documentElement ? doc.documentElement.scrollWidth : 0,
+              doc.body ? doc.body.scrollWidth : 0
+            );
+            if (!userPickedVp && sw < 860 && docW > sw + 28) {
+              setVpMode('desktop', { manual: false });
+              return;
+            }
+            if (vpMode !== 'auto' || Math.abs(scale - 1) > 0.01) {
+              applyViewportLayout();
+            }
+          } catch {}
+        };
+
+        iframe.addEventListener('load', () => {
+          inspectLoadedIframe();
+          settleTimers.push(setTimeout(inspectLoadedIframe, 180));
+        });
+
+        let roObs = null;
+        if (typeof ResizeObserver === 'function') {
+          roObs = new ResizeObserver(() => {
+            if (vpMode !== 'auto' || Math.abs(scale - 1) > 0.01) applyViewportLayout();
+          });
+          roObs.observe(vpBox);
+        }
+
+        modal._cleanupHtmlPreview = () => {
+          settleTimers.forEach(t => clearTimeout(t));
+          settleTimers = [];
+          if (roObs) { try { roObs.disconnect(); } catch {} roObs = null; }
+          if (detachOverlayTouch) detachOverlayTouch();
+          if (detachStageTouch) detachStageTouch();
+          if (detachInnerTouch) detachInnerTouch();
+          vpBox.removeEventListener('wheel', onWheelZoom);
+        };
+
+        applyViewportLayout();
         return;
       }
       const { frontmatter, body } = splitMarkdownFrontmatter(rawText);

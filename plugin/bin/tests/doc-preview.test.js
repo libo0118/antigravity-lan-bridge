@@ -221,10 +221,15 @@ test('studio-app.js 与 studio.css: 语法有效、HTML/视频应用内容器与
   assert.match(appSrc, /data-doc-act="fullscreen"/);
   assert.match(appSrc, /data-doc-act="copy-link"/);
   assert.match(appSrc, /data-doc-act="reload"/);
+  assert.match(appSrc, /data-html-vp/);
+  assert.match(appSrc, /data-html-zoom="fit"/);
+  assert.match(appSrc, /data-html-pan/);
 
   assert.match(cssSrc, /\.doc-preview-modal\s*\{/);
   assert.match(cssSrc, /\.doc-preview-modal\.is-fullscreen\s*\{/);
   assert.match(cssSrc, /\.doc-preview-iframe\s*\{/);
+  assert.match(cssSrc, /\.doc-html-bar\s*\{/);
+  assert.match(cssSrc, /\.doc-html-pan-overlay\s*\{/);
   assert.match(cssSrc, /\.doc-preview-video\s*\{/);
   assert.match(cssSrc, /\.md-carousel\s*\{/);
   assert.doesNotMatch(cssSrc, /var\(--(?:surface|bg-elev|muted|danger)\b/);
