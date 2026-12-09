@@ -180,6 +180,27 @@ test('timeline-v2: 原生等待、已回答、已取消与自动跳过 ASK_QUEST
   assert.match(ansMd, /- \[x\] \(Recommended\) 单文件二进制/);
   assert.match(ansMd, /- \[x\] 自定义回答：顺带支持 systemd/);
 
+  // 3b) 1-based 选项 ID（id="1","2"）选中 ["1"] 时，不能因下标 oi=1 误把第 2 项也标成 [x]
+  const oneBasedQs = [
+    {
+      question: '单选测试',
+      options: [
+        { id: '1', text: '第一项' },
+        { id: '2', text: '第二项' },
+      ],
+      selectedOptionIds: ['1'],
+    },
+  ];
+  const tlOneBased = createTimelineWithSteps([
+    { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: '测一下' }] } },
+    { type: 'CORTEX_STEP_TYPE_ASK_QUESTION', status: 'CORTEX_STEP_STATUS_DONE', askQuestion: { questions: oneBasedQs } },
+  ]);
+  const oneBasedThread = await tlOneBased.getThreadV2({}, 'cid-ask-1based', { skipSideQuestions: true, skipSwarmSiblings: true });
+  const oneBasedMd = oneBasedThread.turns[0].blocks[0].markdown;
+  assert.match(oneBasedMd, /- \[x\] 第一项/);
+  assert.match(oneBasedMd, /- \[ \] 第二项/);
+  assert.doesNotMatch(oneBasedMd, /- \[x\] 第二项/);
+
   // 4) 已取消
   const tlCancel = createTimelineWithSteps([
     { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: '帮我规划' }] } },

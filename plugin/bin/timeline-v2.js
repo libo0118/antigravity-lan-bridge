@@ -1322,9 +1322,10 @@ function createTimelineV2(deps) {
       const st = answerStates[qi];
       const selIds = new Set(st.selectedIds);
       lines.push(`**${qi + 1}. ${String((q && q.question) || '').trim()}**`);
-      normalizedOptsList[qi].forEach((opt, oi) => {
-        const checked = selIds.has(opt.id) || selIds.has(String(oi));
-        lines.push(`${checked ? '- [x] ' : '- '}${opt.label}`);
+      normalizedOptsList[qi].forEach((opt) => {
+        const checked = selIds.has(opt.id);
+        const prefix = (answered && hasAnyAnswer) ? (checked ? '- [x] ' : '- [ ] ') : (checked ? '- [x] ' : '- ');
+        lines.push(`${prefix}${opt.label}`);
       });
       if (st.writeIn) lines.push(`- [x] 自定义回答：${st.writeIn}`);
     });

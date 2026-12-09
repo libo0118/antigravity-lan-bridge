@@ -3094,7 +3094,7 @@ function stepToItems(step, key, threadId) {
       opts.forEach((o, oi) => {
         const label = typeof o === 'string' ? o : (o.text || o.label || o.value || '');
         const oid = (o && typeof o === 'object' && o.id != null) ? String(o.id) : String(oi);
-        if (label) lines.push(`${selIds.has(oid) || selIds.has(String(oi)) ? '- [x] ' : '- '}${label}`);
+        if (label) lines.push(`${selIds.has(oid) ? '- [x] ' : (hasAnyAnswer ? '- [ ] ' : '- ')}${label}`);
       });
       if (writeIn) lines.push(`- [x] 自定义回答：${writeIn}`);
     });
