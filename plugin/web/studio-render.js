@@ -531,9 +531,16 @@
     if (wantsImg) {
       if (resolved && resolved.ok && resolved.file && resolved.file.downloadUrl) {
         const url = escapeHtml(prefixApiUrl(resolved.file.downloadUrl, basePath));
-        const title = escapeHtml(resolved.file.name || name);
+        const rawCaption = String(label || '').trim();
+        const fileName = String(resolved.file.name || pathBasename(cleanPath) || '').trim();
+        const displayTitle = rawCaption || fileName || name;
+        const title = escapeHtml(displayTitle);
+        const capHtml = (rawCaption && rawCaption !== fileName)
+          ? '<span class="md-img-caption">' + escapeHtml(rawCaption) + '</span>'
+          : '';
         return '<span class="md-inline-img-wrap">' +
           '<img class="md-inline-img" src="' + url + '" alt="' + title + '" loading="lazy" data-lightbox-src="' + url + '" data-lightbox-title="' + title + '">' +
+          capHtml +
           '</span>';
       }
       if (resolved && (resolved.missing || resolved.ok === false)) {
@@ -585,22 +592,24 @@
       return stash('<code class="md-inline-code">' + escapeHtml(inner.trim()) + '</code>');
     });
 
-    // 2. Markdown images ![alt](src)
-    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, src) => {
+    // 2. Markdown images ![alt](src) — 支持 alt 中包含单层方括号（如 [PASS 9.2/10] / [?]）
+    s = s.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, src) => {
       if (isLocalRef(src, opts)) return stash(renderLocalFileOrImage(alt, src, true, opts));
       const bp = opts && opts.basePath ? String(opts.basePath).replace(/\/+$/, '') : '';
       const isPrefixedApi = bp && (src.startsWith(bp + '/api/') || src.startsWith(bp + '/media/'));
       if (/^(\/(?:api|media)\/|data:image\/)/i.test(src) || isPrefixedApi) {
         const resolvedSrc = /^data:image\//i.test(src) ? src : prefixApiUrl(src, bp);
         const u = escapeHtml(resolvedSrc);
-        const t = escapeHtml(alt || pathBasename(src) || '图片');
-        return stash('<span class="md-inline-img-wrap"><img class="md-inline-img" src="' + u + '" alt="' + t + '" loading="lazy" data-lightbox-src="' + u + '" data-lightbox-title="' + t + '"></span>');
+        const rawCap = String(alt || '').trim();
+        const t = escapeHtml(rawCap || pathBasename(src) || '图片');
+        const capHtml = rawCap ? '<span class="md-img-caption">' + escapeHtml(rawCap) + '</span>' : '';
+        return stash('<span class="md-inline-img-wrap"><img class="md-inline-img" src="' + u + '" alt="' + t + '" loading="lazy" data-lightbox-src="' + u + '" data-lightbox-title="' + t + '">' + capHtml + '</span>');
       }
       return stash('<span class="file-missing-note">' + ICONS.image + '<span>' + escapeHtml(alt || src) + '</span></span>');
     });
 
-    // 3. Markdown links [label](href)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, href) => {
+    // 3. Markdown links [label](href) — 同样兼容嵌套单层方括号
+    s = s.replace(/\[((?:[^\[\]]|\[[^\]]*\])+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, href) => {
       if (/^sidecar:\/\/swarm\/swarm_board(?:\/|\?|$)/i.test(href)) {
         let tab = '';
         const qIdx = href.indexOf('?');
@@ -743,6 +752,40 @@
     return { html: out.join(''), nextIndex: i };
   }
 
+  function renderCarouselBlock(codeLines, opts) {
+    const raw = (Array.isArray(codeLines) ? codeLines : []).join('\n');
+    const slides = raw
+      .split(/^\s*<!--\s*slide\s*-->\s*$/mi)
+      .map(part => part.trim())
+      .filter(Boolean);
+    if (!slides.length) return '';
+    const count = slides.length;
+    const slidesHtml = slides.map((slideMd, idx) =>
+      '<div class="md-carousel-slide" data-slide-idx="' + idx + '">' +
+        renderMarkdown(slideMd, opts) +
+      '</div>'
+    ).join('');
+    if (count === 1) {
+      return '<div class="md-carousel is-single" data-carousel-count="1">' +
+        '<div class="md-carousel-track">' + slidesHtml + '</div>' +
+      '</div>';
+    }
+    const dotsHtml = slides.map((_, idx) =>
+      '<button type="button" class="md-carousel-dot' + (idx === 0 ? ' is-active' : '') + '" data-carousel-dot="' + idx + '" aria-label="第 ' + (idx + 1) + ' 张"></button>'
+    ).join('');
+    return '<div class="md-carousel" data-carousel-count="' + count + '" data-carousel-idx="0">' +
+      '<div class="md-carousel-head">' +
+        '<span class="md-carousel-counter" data-carousel-counter>1 / ' + count + '</span>' +
+        '<div class="md-carousel-nav">' +
+          '<button type="button" class="md-carousel-btn" data-carousel-nav="prev" aria-label="上一张" disabled>‹ 上一张</button>' +
+          '<button type="button" class="md-carousel-btn" data-carousel-nav="next" aria-label="下一张">下一张 ›</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="md-carousel-track" data-carousel-track>' + slidesHtml + '</div>' +
+      '<div class="md-carousel-dots">' + dotsHtml + '</div>' +
+    '</div>';
+  }
+
   function renderMarkdown(md, opts) {
     if (!md) return '';
     const text = String(md).replace(/\r\n?/g, '\n');
@@ -770,7 +813,11 @@
           i++;
         }
         if (i < lines.length) i++;
-        html.push(renderCodeFence(lang, codeLines));
+        if (lang.toLowerCase() === 'carousel') {
+          html.push(renderCarouselBlock(codeLines, opts));
+        } else {
+          html.push(renderCodeFence(lang, codeLines));
+        }
         continue;
       }
 
@@ -925,9 +972,66 @@
     try { return JSON.stringify(val, null, 2); } catch (_) { return String(val); }
   }
 
+  function syncCarouselUi(carousel, idx) {
+    if (!carousel) return;
+    const count = Number(carousel.getAttribute('data-carousel-count') || 0);
+    if (count <= 1) return;
+    const clamped = Math.min(Math.max(0, Number(idx) || 0), count - 1);
+    carousel.setAttribute('data-carousel-idx', String(clamped));
+    const counter = carousel.querySelector('[data-carousel-counter]');
+    if (counter) counter.textContent = (clamped + 1) + ' / ' + count;
+    const prev = carousel.querySelector('[data-carousel-nav="prev"]');
+    const next = carousel.querySelector('[data-carousel-nav="next"]');
+    if (prev) prev.disabled = clamped <= 0;
+    if (next) next.disabled = clamped >= count - 1;
+    carousel.querySelectorAll('[data-carousel-dot]').forEach((dot) => {
+      dot.classList.toggle('is-active', Number(dot.getAttribute('data-carousel-dot')) === clamped);
+    });
+  }
+
   function wireMarkdownInteractions(container, ctx) {
     if (!container) return;
+    container.querySelectorAll('.md-carousel[data-carousel-count]').forEach((carousel) => {
+      const track = carousel.querySelector('[data-carousel-track]');
+      if (!track || track._carouselScrollWired) return;
+      track._carouselScrollWired = true;
+      let raf = 0;
+      track.addEventListener('scroll', () => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          const w = track.clientWidth || 1;
+          const idx = Math.round(track.scrollLeft / w);
+          syncCarouselUi(carousel, idx);
+        });
+      }, { passive: true });
+    });
     container.addEventListener('click', (e) => {
+      const navBtn = e.target.closest('[data-carousel-nav]');
+      if (navBtn) {
+        const carousel = navBtn.closest('.md-carousel');
+        const track = carousel && carousel.querySelector('[data-carousel-track]');
+        if (carousel && track) {
+          const cur = Number(carousel.getAttribute('data-carousel-idx') || 0);
+          const count = Number(carousel.getAttribute('data-carousel-count') || 1);
+          const dir = navBtn.getAttribute('data-carousel-nav') === 'prev' ? -1 : 1;
+          const nextIdx = Math.min(Math.max(0, cur + dir), count - 1);
+          syncCarouselUi(carousel, nextIdx);
+          track.scrollTo({ left: nextIdx * track.clientWidth, behavior: 'smooth' });
+        }
+        return;
+      }
+      const dotBtn = e.target.closest('[data-carousel-dot]');
+      if (dotBtn) {
+        const carousel = dotBtn.closest('.md-carousel');
+        const track = carousel && carousel.querySelector('[data-carousel-track]');
+        if (carousel && track) {
+          const idx = Number(dotBtn.getAttribute('data-carousel-dot') || 0);
+          syncCarouselUi(carousel, idx);
+          track.scrollTo({ left: idx * track.clientWidth, behavior: 'smooth' });
+        }
+        return;
+      }
       const copyBtn = e.target.closest('[data-action="copy-code"]');
       if (copyBtn) {
         const block = copyBtn.closest('.md-code-block');

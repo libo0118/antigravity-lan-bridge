@@ -3755,6 +3755,115 @@ body[data-theme="dark"] .insp-swarm-count { color: #052E16; }
   overflow-x: auto;
   color: var(--fg-secondary);
 }
+.md-img-caption {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+  word-break: break-word;
+}
+.md-carousel {
+  margin: 12px 0 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.md-carousel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.md-carousel-counter {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 640;
+  color: var(--fg-secondary);
+}
+.md-carousel-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.md-carousel-btn {
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.md-carousel-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.md-carousel-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.md-carousel-track {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.md-carousel-track::-webkit-scrollbar { display: none; }
+.md-carousel-slide {
+  flex: 0 0 100%;
+  min-width: 100%;
+  scroll-snap-align: start;
+  padding: 12px;
+  box-sizing: border-box;
+}
+.md-carousel-slide > :first-child { margin-top: 0; }
+.md-carousel-slide > :last-child { margin-bottom: 0; }
+.md-carousel-slide .md-inline-img-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
+.md-carousel-slide .md-inline-img {
+  width: 100%;
+  max-height: min(62vh, 520px);
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+}
+.md-carousel-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.md-carousel-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--border-strong);
+  cursor: pointer;
+  transition: width 0.16s, background 0.16s;
+}
+.md-carousel-dot.is-active {
+  width: 18px;
+  background: var(--accent);
+}
 .doc-preview-iframe-wrap {
   flex: 1;
   min-height: 0;

@@ -4022,22 +4022,26 @@
       const f = entry.file;
       const isImg = Boolean(f.isImage || /^image\//i.test(f.mime || '') || wantsImg);
       if (isImg && downloadUrl) {
+        const rawLabel = String(el.dataset.label || '').trim();
+        const fileName = String(f.name || fallbackName).trim();
+        const displayTitle = rawLabel || fileName;
         const wrap = document.createElement('span');
         wrap.className = 'md-inline-img-wrap';
         wrap.dataset.resolvePath = rawPath;
         wrap.dataset.resolveKind = 'image';
         wrap.dataset.resolvedSig = sig;
+        if (rawLabel) wrap.dataset.label = rawLabel;
         const img = document.createElement('img');
         img.className = 'md-inline-img';
         img.src = downloadUrl;
-        img.alt = f.name || fallbackName;
+        img.alt = displayTitle;
         img.loading = 'lazy';
         img.dataset.lightboxSrc = downloadUrl;
-        img.dataset.lightboxTitle = f.name || fallbackName;
+        img.dataset.lightboxTitle = displayTitle;
         img.addEventListener('click', ev => {
           ev.preventDefault();
           ev.stopPropagation();
-          const scope = wrap.closest('[data-turn-id]') || $('timeline-stream');
+          const scope = wrap.closest('.doc-preview-md, [data-turn-id]') || $('timeline-stream');
           const all = scope ? Array.from(scope.querySelectorAll('.md-inline-img')) : [img];
           const imgs = all.map(n => ({
             url: n.dataset.lightboxSrc || n.src,
@@ -4047,6 +4051,12 @@
           handleOpenLightbox(imgs, Math.max(0, all.indexOf(img)));
         });
         wrap.appendChild(img);
+        if (rawLabel && rawLabel !== fileName) {
+          const cap = document.createElement('span');
+          cap.className = 'md-img-caption';
+          cap.textContent = rawLabel;
+          wrap.appendChild(cap);
+        }
         el.replaceWith(wrap);
         return;
       }

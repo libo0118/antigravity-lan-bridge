@@ -226,5 +226,38 @@ test('studio-app.js 与 studio.css: 语法有效、HTML/视频应用内容器与
   assert.match(cssSrc, /\.doc-preview-modal\.is-fullscreen\s*\{/);
   assert.match(cssSrc, /\.doc-preview-iframe\s*\{/);
   assert.match(cssSrc, /\.doc-preview-video\s*\{/);
+  assert.match(cssSrc, /\.md-carousel\s*\{/);
   assert.doesNotMatch(cssSrc, /var\(--(?:surface|bg-elev|muted|danger)\b/);
+});
+
+test('studio-render.js: 渲染 Antigravity carousel 轮播图并兼容图片标题嵌套方括号', () => {
+  const SR = loadStudioRender();
+  const resolvedFiles = {
+    '/home/libo/.gemini/antigravity/brain/cid/01.png': {
+      ok: true,
+      file: { name: '01.png', size: 1024, mime: 'image/png', downloadUrl: '/api/sessions/t1/files/img01' },
+    },
+    '/home/libo/.gemini/antigravity/brain/cid/02.png': {
+      ok: true,
+      file: { name: '02.png', size: 1024, mime: 'image/png', downloadUrl: '/api/sessions/t1/files/img02' },
+    },
+  };
+  const md = [
+    '## Tab 2',
+    '',
+    '````carousel',
+    '![02 · 防护与传感器 [PASS 9.2/10]（3D 视图）](/home/libo/.gemini/antigravity/brain/cid/01.png)',
+    '<!-- slide -->',
+    '![08 · 点动操控（清零 28 处 [?]）](/home/libo/.gemini/antigravity/brain/cid/02.png)',
+    '````',
+  ].join('\n');
+
+  const html = SR.renderMarkdown(md, { resolvedFiles, basePath: '/agy' });
+  assert.doesNotMatch(html, /class="md-code-block"/, 'carousel 不应退化为普通代码块');
+  assert.match(html, /class="md-carousel"[^>]*data-carousel-count="2"/);
+  assert.match(html, /data-carousel-counter>1 \/ 2</);
+  assert.match(html, /src="\/agy\/api\/sessions\/t1\/files\/img01"/);
+  assert.match(html, /src="\/agy\/api\/sessions\/t1\/files\/img02"/);
+  assert.match(html, /class="md-img-caption">02 · 防护与传感器 \[PASS 9\.2\/10\]（3D 视图）</);
+  assert.match(html, /class="md-img-caption">08 · 点动操控（清零 28 处 \[\?\]）</);
 });
