@@ -154,3 +154,72 @@ test('studio-app.js: openAgyVersionModal 在手机端使用 setSidebarOpen(false
   assert.match(src, /function openAgyVersionModal\(\)[\s\S]{0,120}setSidebarOpen\(false\)/);
   assert.match(src, /function openAgyVersionModal\(\)[\s\S]{0,8000}openModal\(wrap,\s*\{\s*maxWidth:/);
 });
+
+test('createAgyUpdater 本机已安装新版时跳过重复下载，并优雅停止旧版 SSH 遗留进程后重启常驻服务', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-updater-switch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'data');
+  const home = path.join(dir, 'home');
+
+  const optDir = path.join(home, '.local', 'opt', 'antigravity', 'Antigravity-x64');
+  fs.mkdirSync(path.join(optDir, 'resources', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(optDir, '.version'), '2.40.0\n', 'utf8');
+  fs.writeFileSync(path.join(optDir, 'resources', 'bin', 'language_server'), 'bin240', 'utf8');
+
+  const unitDir = path.join(home, '.config', 'systemd', 'user');
+  fs.mkdirSync(unitDir, { recursive: true });
+  fs.writeFileSync(path.join(unitDir, 'antigravity-ls.service'), '[Service]\nExecStart=/home/libo/.local/bin/antigravity-ls-start.sh\n', 'utf8');
+
+  const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  const hubFile = path.join(daemonDir, 'ls_test.json');
+  fs.writeFileSync(hubFile, JSON.stringify({ pid: 43210, lsVersion: '2.39.0' }), 'utf8');
+  fs.writeFileSync(hubFile + '.lease', 'dev-linux 43210 1 v1\n', 'utf8');
+
+  const killed = [];
+  const restarted = [];
+  let alive = true;
+  const updater = createAgyUpdater({
+    dataDir,
+    homedir: home,
+    platform: 'linux',
+    arch: 'x64',
+    intervalMs: 7200000,
+    getLsInfo: async () => ({ ok: true, pid: 43210, version: '2.39.0', hubFile }),
+    findCliBin: () => '',
+    killPid: (pid, sig) => {
+      killed.push({ pid, sig });
+      if (sig === 'SIGTERM') alive = false;
+      else if (sig === 0 && !alive) throw new Error('ESRCH');
+    },
+    fetchText: async url => {
+      if (url.includes('getting-started.md')) {
+        return '[Download](https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.0-100/linux-x64/Antigravity.tar.gz)';
+      }
+      return JSON.stringify({ version: '1.5.30', url: 'https://example.com/cli.tar.gz' });
+    },
+    execText: async (cmd, args) => {
+      if (cmd === 'systemctl' && args[1] === 'is-active') return { stdout: 'active\n', stderr: '' };
+      if (cmd === 'systemctl' && args[1] === 'restart') {
+        restarted.push(args[2]);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  await updater.checkUpdates({ force: true });
+  const started = updater.startUpgrade('app');
+  assert.equal(started.ok, true);
+  for (let i = 0; i < 40; i++) {
+    if (updater.getStatusSnapshot().upgrade.state !== 'upgrading') break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  const st = updater.getStatusSnapshot();
+  assert.equal(st.upgrade.state, 'done');
+  assert.equal(st.app.current, '2.40.0');
+  assert.equal(st.app.hasUpdate, false);
+  assert.ok(killed.some(k => k.pid === 43210 && k.sig === 'SIGTERM'), '应先优雅停止旧版 SSH 遗留进程');
+  assert.deepEqual(restarted, ['antigravity-ls.service']);
+  assert.match(st.upgrade.logs, /跳过重复下载/);
+});

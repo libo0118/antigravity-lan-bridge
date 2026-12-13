@@ -750,8 +750,15 @@ function createAgyUpdater(opts = {}) {
     const optParent = path.join(homedir, '.local', 'opt', 'antigravity');
     const targetDir = path.join(optParent, 'Antigravity-x64');
     const targetLsBin = path.join(targetDir, 'resources', 'bin', 'language_server');
+    const installedOptVer = (() => {
+      try { return normalizeSemver(fs.readFileSync(path.join(targetDir, '.version'), 'utf8')); } catch { return ''; }
+    })();
+    const alreadyInstalledOpt = installedOptVer === targetVer && fs.existsSync(targetLsBin);
 
-    if (presyncedBin) {
+    if (alreadyInstalledOpt) {
+      upgrade.message = `本机已安装 v${targetVer}，正在切换运行实例…`;
+      appendLog(`检测到本机常驻目录已安装 v${targetVer}（${targetLsBin}），跳过重复下载，直接切换运行实例…\n`);
+    } else if (presyncedBin) {
       upgrade.message = `发现本机已同步 v${targetVer} 引擎，直接原地升级…`;
       appendLog(`发现本机已同步的 v${targetVer} 二进制：${presyncedBin}\n跳过 205 MB 网络下载，直接原地更新…\n`);
       fs.mkdirSync(path.dirname(targetLsBin), { recursive: true });
@@ -810,8 +817,10 @@ function createAgyUpdater(opts = {}) {
       }
     }
 
-    // 同步更新 systemd antigravity-ls.service 版本参数并在活跃时重启
+    // 同步更新 systemd antigravity-ls.service 版本参数并在活跃时重启；
+    // 若存在旧版 --persistent_mode SSH 遗留进程阻塞了常驻服务接管，先优雅终止旧进程再重启切入新版
     const unitFile = path.join(homedir, '.config', 'systemd', 'user', 'antigravity-ls.service');
+    let switchedService = false;
     if (fs.existsSync(unitFile)) {
       const prevUnit = fs.readFileSync(unitFile, 'utf8');
       const nextUnit = prevUnit.replace(/--override_ide_version=\d+\.\d+\.\d+/, `--override_ide_version=${targetVer}`);
@@ -823,26 +832,52 @@ function createAgyUpdater(opts = {}) {
       try {
         const act = await execText('systemctl', ['--user', 'is-active', 'antigravity-ls.service'], { timeout: 5000 });
         if (String(act.stdout || '').trim() === 'active') {
+          let curLs = null;
+          try { curLs = await getLsInfo(); } catch { curLs = null; }
+          const curPid = Number(curLs && curLs.pid) || 0;
+          const curVer = normalizeSemver(curLs && curLs.version);
+          if (curPid > 0 && curVer && compareSemver(targetVer, curVer) > 0) {
+            appendLog(`检测到旧版运行实例 PID ${curPid} (v${curVer})，正在优雅停止以便常驻服务切入 v${targetVer}…\n`);
+            const killFn = typeof opts.killPid === 'function'
+              ? opts.killPid
+              : (pid, sig) => process.kill(pid, sig);
+            try { killFn(curPid, 'SIGTERM'); } catch { /* already exited */ }
+            const deadline = nowFn() + 5000;
+            while (nowFn() < deadline) {
+              let alive = false;
+              try { killFn(curPid, 0); alive = true; } catch { alive = false; }
+              if (!alive) break;
+              await new Promise(r => setTimeout(r, 200));
+            }
+          }
           appendLog('$ systemctl --user restart antigravity-ls.service\n');
           await execText('systemctl', ['--user', 'restart', 'antigravity-ls.service'], { timeout: 25000 });
+          switchedService = true;
         }
-      } catch { /* 若当前走 SSH 实例未启动该服务则不打扰 */ }
+      } catch { /* 若未启用该服务则不打扰 */ }
     }
 
-    const cleaned = cleanupOldVersions({ homedir, activeAppVersion: targetVer, latestInstalledAppVersion: targetVer });
+    const cleaned = cleanupOldVersions({
+      homedir,
+      activeAppVersion: switchedService ? targetVer : (state.app.current || targetVer),
+      latestInstalledAppVersion: targetVer,
+    });
     if (cleaned.removed.length) {
       appendLog(`已自动清理 ${cleaned.removed.length} 个旧版本残留，释放 ${formatBytesMB(cleaned.freedBytes)}\n`);
     }
 
     upgrade.toVersion = targetVer;
-    if (state.app.mode !== 'ssh-remote') {
+    if (switchedService || state.app.mode !== 'ssh-remote') {
       state.app.current = targetVer;
       state.app.hasUpdate = false;
+      if (switchedService) state.app.mode = 'local';
     }
     const cleanNote = cleaned.removed.length ? `；已清理旧版 ${formatBytesMB(cleaned.freedBytes)}` : '';
-    upgrade.message = state.app.mode === 'ssh-remote'
+    const reuseNote = alreadyInstalledOpt ? '（复用本机已安装包，跳过下载）'
+      : presyncedBin ? '（复用本机已同步包，0 流量秒升）' : '';
+    upgrade.message = (!switchedService && state.app.mode === 'ssh-remote')
       ? `本机 Antigravity 安装包已更新至 v${targetVer}（当前运行 Windows SSH 实例，请同步更新桌面端并重连 SSH${cleanNote}）`
-      : `Antigravity 服务已升级至 v${targetVer}${presyncedBin ? '（复用本机已同步包，0 流量秒升）' : ''}${cleanNote}`;
+      : `Antigravity 服务已升级并切换至 v${targetVer}${reuseNote}${cleanNote}`;
     saveCache();
     log(upgrade.message);
   }
