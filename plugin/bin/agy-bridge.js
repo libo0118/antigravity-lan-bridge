@@ -25,6 +25,7 @@ const swarmBoard = require('./swarm-board');
 const sec = require('./security.js');
 const { createPowertoolsBridge } = require('./powertools-bridge.js');
 const { createAgyUpdater } = require('./agy-updater.js');
+const { createAgyAccountManager } = require('./agy-accounts.js');
 const { createQueuedMessageStore } = require('./queued-messages.js');
 const path = require('path');
 const crypto = require('crypto');
@@ -2224,7 +2225,16 @@ function uploadsDir() {
   return d;
 }
 
-const MAX_UPLOAD_FILE_BYTES = Math.max(5, Number(process.env.AGY_MAX_UPLOAD_MB) || 50) * 1024 * 1024;
+// 默认不设硬上限（0 = 仅受宿主机可用磁盘余量保护）；若显式设置 AGY_MAX_UPLOAD_MB > 0 则按其限流
+const MAX_UPLOAD_FILE_BYTES = (() => {
+  const raw = Number(process.env.AGY_MAX_UPLOAD_MB);
+  return (Number.isFinite(raw) && raw > 0) ? Math.round(raw * 1024 * 1024) : 0;
+})();
+const UPLOAD_MIN_FREE_BYTES = 512 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
+const UPLOAD_MAX_SINGLE_CHUNK_BYTES = 16 * 1024 * 1024;
+const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const CHUNK_UPLOADS = new Map();
 
 function sanitizeUploadFilename(rawName) {
   const base = path.basename(String(rawName || 'file.bin').replace(/\\/g, '/'))
@@ -2240,14 +2250,208 @@ function sanitizeUploadFilename(rawName) {
 
 function formatUploadSize(bytes) {
   const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   if (n >= 1024) return `${Math.round(n / 1024)} KB`;
   return `${n} B`;
 }
 
+function checkUploadDiskSpace(dir, expectedBytes = 0) {
+  if (typeof fs.statfsSync !== 'function') return;
+  let st;
+  try { st = fs.statfsSync(dir); } catch { return; }
+  const avail = Number(st.bavail) * Number(st.bsize);
+  if (!Number.isFinite(avail) || avail <= 0) return;
+  const need = Math.max(0, Number(expectedBytes) || 0) + UPLOAD_MIN_FREE_BYTES;
+  if (avail < need) {
+    const err = new Error(`宿主机磁盘可用空间不足（剩余 ${formatUploadSize(avail)}，需预留至少 512 MB）`);
+    err.statusCode = 507;
+    throw err;
+  }
+}
+
+function pruneStaleChunkUploads(now = Date.now()) {
+  for (const [id, sess] of CHUNK_UPLOADS.entries()) {
+    if (!sess || now - (sess.updatedAt || sess.createdAt || 0) > UPLOAD_SESSION_TTL_MS) {
+      CHUNK_UPLOADS.delete(id);
+      if (sess && sess.tmpPath) {
+        try { fs.unlinkSync(sess.tmpPath); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+function initChunkUpload({ name, mime, size }) {
+  pruneStaleChunkUploads();
+  const dir = uploadsDir();
+  const safeName = sanitizeUploadFilename(name);
+  const cleanMime = String(mime || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+  const expectedSize = Number(size);
+  if (!Number.isFinite(expectedSize) || expectedSize < 0) {
+    const err = new Error('无效的文件大小');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (expectedSize === 0) {
+    const err = new Error('上传文件为空');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (MAX_UPLOAD_FILE_BYTES > 0 && expectedSize > MAX_UPLOAD_FILE_BYTES) {
+    const err = new Error(`文件超过上限（最大 ${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))} MB）`);
+    err.statusCode = 413;
+    throw err;
+  }
+  checkUploadDiskSpace(dir, expectedSize);
+  const uploadId = crypto.randomBytes(12).toString('hex');
+  const tmpPath = path.join(dir, `.chunk-${uploadId}.part`);
+  fs.writeFileSync(tmpPath, Buffer.alloc(0));
+  const now = Date.now();
+  CHUNK_UPLOADS.set(uploadId, {
+    id: uploadId,
+    name: safeName,
+    mime: cleanMime,
+    expectedSize,
+    received: 0,
+    tmpPath,
+    hash: crypto.createHash('sha256'),
+    createdAt: now,
+    updatedAt: now,
+    busy: false,
+  });
+  return { uploadId, chunkSize: UPLOAD_CHUNK_SIZE, name: safeName, mime: cleanMime, size: expectedSize };
+}
+
+function appendChunkUpload(uploadId, offset, req) {
+  return new Promise((resolve, reject) => {
+    const id = String(uploadId || '').trim();
+    const sess = CHUNK_UPLOADS.get(id);
+    if (!sess) {
+      const err = new Error('上传会话不存在或已过期，请重新上传');
+      err.statusCode = 404;
+      return reject(err);
+    }
+    if (sess.busy) {
+      const err = new Error('同一上传任务正在写入分片，请稍候');
+      err.statusCode = 409;
+      err.extra = { received: sess.received };
+      return reject(err);
+    }
+    const wantOffset = Number(offset);
+    if (!Number.isInteger(wantOffset) || wantOffset !== sess.received) {
+      const err = new Error(`分片偏移不匹配（期望 ${sess.received}，收到 ${offset}）`);
+      err.statusCode = 409;
+      err.extra = { received: sess.received };
+      return reject(err);
+    }
+    sess.busy = true;
+    sess.updatedAt = Date.now();
+    const ws = fs.createWriteStream(sess.tmpPath, { flags: 'a' });
+    const startReceived = sess.received;
+    const chunkBufs = [];
+    let chunkSize = 0;
+    let settled = false;
+
+    const failWith = (msg, statusCode = 400, extra = null) => {
+      if (settled) return;
+      settled = true;
+      sess.busy = false;
+      try { ws.destroy(); } catch { /* ignore */ }
+      try { fs.truncateSync(sess.tmpPath, startReceived); } catch { /* ignore */ }
+      const err = new Error(msg);
+      err.statusCode = statusCode;
+      if (extra) err.extra = extra;
+      reject(err);
+    };
+
+    req.on('data', chunk => {
+      if (settled) return;
+      chunkSize += chunk.length;
+      if (chunkSize > UPLOAD_MAX_SINGLE_CHUNK_BYTES) {
+        req.resume();
+        return failWith(`单个分片超过上限（最大 ${Math.round(UPLOAD_MAX_SINGLE_CHUNK_BYTES / (1024 * 1024))} MB）`, 413);
+      }
+      if (MAX_UPLOAD_FILE_BYTES > 0 && startReceived + chunkSize > MAX_UPLOAD_FILE_BYTES) {
+        req.resume();
+        return failWith(`文件超过上限（最大 ${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))} MB）`, 413);
+      }
+      chunkBufs.push(chunk);
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once('drain', () => { if (!settled) req.resume(); });
+      }
+    });
+    req.on('aborted', () => failWith('分片上传已中断', 499));
+    req.on('error', err => failWith(err.message || '读取分片流失败', 400));
+    ws.on('error', err => failWith(`写入分片失败：${err.message}`, 500));
+    req.on('end', () => {
+      if (settled) return;
+      ws.end(() => {
+        if (settled) return;
+        for (const b of chunkBufs) sess.hash.update(b);
+        sess.received = startReceived + chunkSize;
+        sess.updatedAt = Date.now();
+        sess.busy = false;
+        settled = true;
+        resolve({ uploadId: id, received: sess.received, expectedSize: sess.expectedSize });
+      });
+    });
+  });
+}
+
+function completeChunkUpload(uploadId) {
+  const id = String(uploadId || '').trim();
+  const sess = CHUNK_UPLOADS.get(id);
+  if (!sess) {
+    const err = new Error('上传会话不存在或已过期');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (sess.busy) {
+    const err = new Error('分片仍在写入中，请稍后再完成');
+    err.statusCode = 409;
+    throw err;
+  }
+  if (sess.received === 0) {
+    abortChunkUpload(id);
+    const err = new Error('上传文件为空');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (sess.expectedSize > 0 && sess.received !== sess.expectedSize) {
+    const err = new Error(`上传不完整（已接收 ${sess.received} / 期望 ${sess.expectedSize} 字节）`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const dir = uploadsDir();
+  const digest = sess.hash.digest('hex').slice(0, 12);
+  const finalName = `${Date.now()}-${digest}-${sess.name}`;
+  const abs = path.join(dir, finalName);
+  fs.renameSync(sess.tmpPath, abs);
+  CHUNK_UPLOADS.delete(id);
+  const fileId = rememberFile(abs);
+  return {
+    name: sess.name,
+    mime: sess.mime,
+    size: sess.received,
+    path: abs,
+    downloadUrl: `/api/sessions/_/files/${fileId}`,
+  };
+}
+
+function abortChunkUpload(uploadId) {
+  const id = String(uploadId || '').trim();
+  const sess = CHUNK_UPLOADS.get(id);
+  if (!sess) return false;
+  CHUNK_UPLOADS.delete(id);
+  try { fs.unlinkSync(sess.tmpPath); } catch { /* ignore */ }
+  return true;
+}
+
 function normalizeUploadedFiles(rawFiles) {
   if (!Array.isArray(rawFiles) || !rawFiles.length) return [];
   const root = path.resolve(uploadsDir());
+  const cmpRoot = process.platform === 'win32' ? root.toLowerCase() : root;
   const out = [];
   for (const f of rawFiles) {
     if (out.length >= 8) break;
@@ -2255,7 +2459,8 @@ function normalizeUploadedFiles(rawFiles) {
     const rawPath = String(f.path || '').trim();
     if (!rawPath) continue;
     const abs = path.resolve(rawPath);
-    if (abs !== root && !abs.startsWith(root + path.sep)) continue;
+    const cmpAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (cmpAbs !== cmpRoot && !cmpAbs.startsWith(cmpRoot + path.sep)) continue;
     let st;
     try { st = fs.statSync(abs); } catch { continue; }
     if (!st.isFile()) continue;
@@ -2272,6 +2477,8 @@ function normalizeUploadedFiles(rawFiles) {
 function saveBinaryUploadStream(req, rawName, rawMime) {
   return new Promise((resolve, reject) => {
     const dir = uploadsDir();
+    const expectedLen = Number(req.headers && req.headers['content-length']) || 0;
+    try { checkUploadDiskSpace(dir, expectedLen); } catch (e) { return reject(e); }
     const safeName = sanitizeUploadFilename(rawName);
     const mime = String(rawMime || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
     const tmp = path.join(dir, `.upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`);
@@ -2296,7 +2503,7 @@ function saveBinaryUploadStream(req, rawName, rawMime) {
     req.on('data', chunk => {
       if (settled) return;
       size += chunk.length;
-      if (size > MAX_UPLOAD_FILE_BYTES) {
+      if (MAX_UPLOAD_FILE_BYTES > 0 && size > MAX_UPLOAD_FILE_BYTES) {
         req.resume();
         return failWith(`文件超过上限（最大 ${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))} MB）`, 413);
       }
@@ -2319,8 +2526,9 @@ function saveBinaryUploadStream(req, rawName, rawMime) {
         const abs = path.join(dir, finalName);
         try {
           fs.renameSync(tmp, abs);
+          const fileId = rememberFile(abs);
           settled = true;
-          resolve({ name: safeName, mime, size, path: abs });
+          resolve({ name: safeName, mime, size, path: abs, downloadUrl: `/api/sessions/_/files/${fileId}` });
         } catch (e) {
           failWith(`保存上传文件失败：${e.message}`, 500);
         }
@@ -2486,7 +2694,11 @@ async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
   learnPlanModel(pc.modelName, pc.planModel);
   const baseText = clean || (uploadedFiles.length ? '请查看附带的文件' : (media.length ? '请查看附带的图片' : ''));
   const fileSuffix = uploadedFiles.length
-    ? `\n\n[用户上传附件，已保存到本机]\n${uploadedFiles.map(f => `- ${f.name} (${formatUploadSize(f.size)}): ${f.path}`).join('\n')}`
+    ? `\n\n[用户上传附件，已保存到本机]\n${uploadedFiles.map(f => {
+        const uriPath = f.path.replace(/\\/g, '/');
+        const uri = `file://${uriPath.startsWith('/') ? '' : '/'}${encodeURI(uriPath)}`;
+        return `- [${f.name}](${uri}) (${formatUploadSize(f.size)}): ${f.path}`;
+      }).join('\n')}`
     : '';
   const finalText = baseText + fileSuffix;
   const slashBuilt = (clean || (opts.slashCommand && typeof opts.slashCommand === 'object'))
@@ -2563,15 +2775,21 @@ async function createThread(cfg, opts = {}) {
   await lsRpc(cfg, 'StartCascade', body);
   if (mode) await syncConversationPermissionPreset(cfg, cascadeId, mode);
   invalidateTrajCache();
-  const text = opts.text || opts.prompt || opts.message;
+  const text = opts.text ?? opts.prompt ?? opts.message ?? '';
+  const hasImages = Array.isArray(opts.images) && opts.images.length > 0;
+  const hasFiles = Array.isArray(opts.files) && opts.files.length > 0;
+  const hasTextBlocks = Array.isArray(opts.textBlocks) && opts.textBlocks.length > 0;
+  const hasFirstTurn = Boolean(String(text).trim() || hasImages || hasFiles || hasTextBlocks);
   const wantFull = want || modelName;
   if (wantFull || mode) savePrefs(cascadeId, { model: modelBaseOf(wantFull), effort: effortOf(wantFull) || (executeModel ? effortOf(nameOfEnum(executeModel)) : null), permissionMode: mode });
   // 把完整的 id（含档位）传下去：sendUserMessage 里再 normalizeWant 一次会丢掉档位
-  if (text) {
+  if (hasFirstTurn) {
     await sendUserMessage(cfg, cascadeId, text, {
       model: wantFull,
       permissionMode: mode,
-      images: Array.isArray(opts.images) ? opts.images : undefined,
+      images: hasImages ? opts.images : undefined,
+      files: hasFiles ? opts.files : undefined,
+      textBlocks: hasTextBlocks ? opts.textBlocks : undefined,
       slashCommand: opts.slashCommand || null,
     });
   }
@@ -3889,6 +4107,15 @@ function agyResetsInSec(iso, nowMs) {
   return Number.isFinite(ms) ? Math.max(0, Math.round((ms - nowMs) / 1000)) : null;
 }
 
+function parseAgyAccount(userStatusRes) {
+  const us = (userStatusRes && (userStatusRes.userStatus || userStatusRes)) || null;
+  if (!us || typeof us !== 'object') return null;
+  const name = typeof us.name === 'string' ? us.name.trim() : '';
+  const email = typeof us.email === 'string' ? us.email.trim() : '';
+  if (!name && !email) return null;
+  return { name: name || null, email: email || null };
+}
+
 function parseAgyPlanAndCredits(userStatusRes) {
   const us = (userStatusRes && (userStatusRes.userStatus || userStatusRes)) || null;
   if (!us || typeof us !== 'object') return { plan: null, planMeta: null, credits: null };
@@ -4137,6 +4364,7 @@ function agyParseSummaryGroups(quotaSummaryRes, nowMs) {
 
 function buildAgyQuotaSnapshot({ userStatusRes, quotaSummaryRes, availModelsRes, nowMs = Date.now() }) {
   const us = (userStatusRes && (userStatusRes.userStatus || userStatusRes)) || null;
+  const account = parseAgyAccount(userStatusRes);
   const { plan, planMeta, credits } = parseAgyPlanAndCredits(userStatusRes);
   const { enumMeta, fallbackConfigs } = agyNormalizeAvailableModels(availModelsRes);
   const rawUserConfigs = Array.isArray(us && us.cascadeModelConfigData && us.cascadeModelConfigData.clientModelConfigs)
@@ -4173,10 +4401,10 @@ function buildAgyQuotaSnapshot({ userStatusRes, quotaSummaryRes, availModelsRes,
       if (rms < prod.earliestMs) { prod.earliestMs = rms; prod.earliestIso = resetIso; }
     }
   }
-  return finalizeAgyQuotaSnapshot({ summaryGroups, products, rawConfigs, plan, credits, nowMs });
+  return finalizeAgyQuotaSnapshot({ summaryGroups, products, rawConfigs, account, plan, credits, nowMs });
 }
 
-function finalizeAgyQuotaSnapshot({ summaryGroups, products, rawConfigs, plan, credits, nowMs }) {
+function finalizeAgyQuotaSnapshot({ summaryGroups, products, rawConfigs, account = null, plan, credits, nowMs }) {
   const poolMap = new Map();
   const ensure = (id, titleHint, sg) => {
     let p = poolMap.get(id);
@@ -4253,7 +4481,7 @@ function finalizeAgyQuotaSnapshot({ summaryGroups, products, rawConfigs, plan, c
   const source = summaryGroups.length && rawConfigs.length ? 'quota_summary_and_configs'
     : summaryGroups.length ? 'quota_summary_only'
     : rawConfigs.length ? 'model_configs_only' : 'empty';
-  return { ok: true, fetchedAt: new Date(nowMs).toISOString(), stale: false, source, plan, credits, groups };
+  return { ok: true, fetchedAt: new Date(nowMs).toISOString(), stale: false, source, account, plan, credits, groups };
 }
 
 function refreshAgyQuotaCountdowns(snap, nowMs, overrides = {}) {
@@ -4268,6 +4496,56 @@ function refreshAgyQuotaCountdowns(snap, nowMs, overrides = {}) {
         resetsInSec: b.resetsAt ? agyResetsInSec(b.resetsAt, nowMs) : null,
       })),
     })),
+  };
+}
+
+let AGY_ACCOUNTS = null;
+function getAgyAccountManager() {
+  if (!AGY_ACCOUNTS) {
+    AGY_ACCOUNTS = createAgyAccountManager({ log });
+  }
+  return AGY_ACCOUNTS;
+}
+
+function invalidateLsAndQuotaCache(cfg) {
+  LS = null;
+  LS_CHECKED_AT = 0;
+  LS_FAILED_AT = 0;
+  AGY_QUOTA_CACHE = { at: 0, snapshot: null };
+  if (cfg && cfg.languageServer) {
+    cfg.languageServer = null;
+  }
+}
+
+async function waitForLsReadyAfterSwitch(cfg, targetEmail, timeoutMs = 18000) {
+  const want = String(targetEmail || '').trim().toLowerCase();
+  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  invalidateLsAndQuotaCache(cfg);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 600));
+    invalidateLsAndQuotaCache(cfg);
+    try {
+      const ls = await getLS(cfg);
+      if (!ls || !ls.ok) continue;
+      const statusRes = await lsRpc(cfg, 'GetUserStatus', {});
+      const acct = parseAgyAccount(statusRes);
+      const gotEmail = acct && acct.email ? acct.email.trim().toLowerCase() : '';
+      if (gotEmail && (!want || gotEmail === want || Date.now() - startedAt > 7000)) {
+        const quota = await fetchAgyQuota(cfg, { force: true });
+        const matched = !want || gotEmail === want;
+        return {
+          lsVerified: matched,
+          quota,
+          warning: matched ? '' : `language_server 当前仍返回账号 ${gotEmail}，可能被桌面 SSH 窗口重新接管`,
+        };
+      }
+    } catch {}
+  }
+  return {
+    lsVerified: false,
+    quota: null,
+    warning: 'language_server 正在重启加载新凭据，请几秒后点击刷新查看最新额度',
   };
 }
 
@@ -4300,6 +4578,7 @@ async function fetchAgyQuota(cfg, { force = false } = {}) {
       stale: false,
       source: 'unavailable',
       error: errMsg,
+      account: null,
       plan: null,
       credits: null,
       groups: [],
@@ -4313,6 +4592,16 @@ async function fetchAgyQuota(cfg, { force = false } = {}) {
     nowMs,
   });
   AGY_QUOTA_CACHE = { at: nowMs, snapshot };
+  if (snapshot && snapshot.ok && snapshot.account && snapshot.account.email) {
+    try {
+      getAgyAccountManager().syncAccountMeta({
+        email: snapshot.account.email,
+        name: snapshot.account.name || '',
+        planName: (snapshot.plan && snapshot.plan.planName) || '',
+        tierName: (snapshot.plan && snapshot.plan.tierName) || '',
+      });
+    } catch {}
+  }
   return snapshot;
 }
 
@@ -4363,6 +4652,101 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     const rf = url.searchParams.get('refresh');
     const force = rf === '1' || rf === 'true';
     return send(res, 200, await fetchAgyQuota(cfg, { force }));
+  }
+  if (req.method === 'GET' && route === '/api/v2/accounts') {
+    try {
+      const mgr = getAgyAccountManager();
+      const cachedSnap = AGY_QUOTA_CACHE && AGY_QUOTA_CACHE.snapshot;
+      const curEmail = cachedSnap && cachedSnap.account && cachedSnap.account.email ? cachedSnap.account.email : '';
+      const curPlan = cachedSnap && cachedSnap.plan ? cachedSnap.plan : null;
+      return send(res, 200, await mgr.listAccounts({ currentLsEmail: curEmail, currentLsPlan: curPlan }));
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '读取账号列表失败');
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/switch') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止切换账号');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      const mgr = getAgyAccountManager();
+      const result = await mgr.switchAccount({
+        accountId: body && body.accountId,
+        syncCli: body && body.syncCli !== false,
+        syncLs: body && body.syncLs !== false,
+        restartLs: body && body.restartLs !== false,
+        onLsRestarted: ({ targetEmail }) => waitForLsReadyAfterSwitch(cfg, targetEmail),
+      });
+      return send(res, 200, result);
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '切换账号失败');
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/login/start') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止添加账号');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      const mgr = getAgyAccountManager();
+      return send(res, 200, await mgr.startLogin({ label: body && body.label }));
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '启动 Google 登录引导失败');
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/login/complete') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止添加账号');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      const mgr = getAgyAccountManager();
+      const result = await mgr.completeLogin({
+        loginId: body && body.loginId,
+        code: body && body.code,
+        label: body && body.label,
+        switchNow: body && body.switchNow !== false,
+        onLsRestarted: ({ targetEmail }) => waitForLsReadyAfterSwitch(cfg, targetEmail),
+      });
+      return send(res, 200, result);
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '完成 Google 授权失败');
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/login/cancel') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止操作登录会话');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    return send(res, 200, getAgyAccountManager().cancelLogin({ loginId: body && body.loginId }));
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/meta') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止修改账号备注');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      return send(res, 200, await getAgyAccountManager().updateAccountMeta({
+        accountId: body && body.accountId,
+        label: body && body.label,
+      }));
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '更新账号备注失败');
+    }
+  }
+  if (req.method === 'POST' && route === '/api/v2/accounts/delete') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止删除账号');
+    let body = {};
+    try { body = await readBody(req); } catch (e) { return fail(res, 400, e.message || '请求体不是 JSON'); }
+    try {
+      return send(res, 200, await getAgyAccountManager().deleteAccount({
+        accountId: body && body.accountId,
+      }));
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '删除账号失败');
+    }
   }
   if (req.method === 'GET' && route === '/api/v2/powertools/status') {
     return send(res, 200, {
@@ -4530,6 +4914,51 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     } catch (e) {
       return fail(res, e.statusCode || 400, e.message || '上传失败');
     }
+  }
+  if (req.method === 'POST' && route === '/api/v2/uploads/init') {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
+    let body;
+    try { body = await readBody(req); } catch { return fail(res, 400, '请求体不是 JSON'); }
+    try {
+      const info = initChunkUpload(body || {});
+      return send(res, 200, { status: 'ok', ...info });
+    } catch (e) {
+      return fail(res, e.statusCode || 400, e.message || '初始化分片上传失败');
+    }
+  }
+  const mChunk = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})\/chunk$/i.exec(route);
+  if (req.method === 'POST' && mChunk) {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
+    const offset = url.searchParams.get('offset') ?? req.headers['x-upload-offset'] ?? '0';
+    try {
+      const r = await appendChunkUpload(mChunk[1], offset, req);
+      return send(res, 200, { status: 'ok', ...r });
+    } catch (e) {
+      if (e && e.extra) {
+        return send(res, e.statusCode || 400, { status: 'error', message: e.message || '分片上传失败', ...e.extra });
+      }
+      return fail(res, e.statusCode || 400, e.message || '分片上传失败');
+    }
+  }
+  const mComplete = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})\/complete$/i.exec(route);
+  if (req.method === 'POST' && mComplete) {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
+    try {
+      const saved = completeChunkUpload(mComplete[1]);
+      return send(res, 200, { status: 'ok', file: saved });
+    } catch (e) {
+      return fail(res, e.statusCode || 400, e.message || '完成上传失败');
+    }
+  }
+  const mAbort = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})$/i.exec(route);
+  if (req.method === 'DELETE' && mAbort) {
+    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止取消上传');
+    abortChunkUpload(mAbort[1]);
+    return send(res, 200, { status: 'ok' });
   }
   if (req.method === 'POST' && route === '/api/v2/files/resolve') {
     let body;
@@ -5255,7 +5684,7 @@ async function handle(req, res, cfg) {
         return fail(res, 403, '当前为只读访问密钥，禁止执行修改或发送指令');
       }
       let body;
-      try { body = await readBody(req); } catch { return fail(res, 400, '请求体不是 JSON'); }
+      try { body = await readBody(req, 16 << 20); } catch (e) { return fail(res, 400, (e && e.message) || '请求体不是 JSON'); }
       return remoteCreate(res, cfg, body);
     }
     if (/^\/remote\/events\//.test(route)) return fail(res, 400, '事件流需要 WebSocket 升级');
@@ -5924,11 +6353,16 @@ async function remoteCreate(res, cfg, body) {
   try {
     const b = body || {};
     const r = await createThread(cfg, b);
-    const hasText = Boolean(b.text || b.prompt || b.message);
+    const hasFirstTurn = Boolean(
+      String(b.text ?? b.prompt ?? b.message ?? '').trim()
+      || (Array.isArray(b.images) && b.images.length)
+      || (Array.isArray(b.files) && b.files.length)
+      || (Array.isArray(b.textBlocks) && b.textBlocks.length)
+    );
     return send(res, 200, {
       status: 'ok',
       id: r.id,
-      firstTurn: hasText ? 'accepted' : 'skipped',
+      firstTurn: hasFirstTurn ? 'accepted' : 'skipped',
       projectId: r.projectId || null,
       cwd: r.cwd || null,
       model: r.model || null,
@@ -7030,8 +7464,18 @@ module.exports = {
   applyPermission,
   syncConversationPermissionPreset,
   setConversationPinned,
+  uploadsDir,
   sanitizeUploadFilename,
   normalizeUploadedFiles,
+  formatUploadSize,
+  initChunkUpload,
+  appendChunkUpload,
+  completeChunkUpload,
+  abortChunkUpload,
+  createThread,
+  remoteCreate,
+  sendUserMessage,
+  parseAgyAccount,
   parseAgyPlanAndCredits,
   buildAgyQuotaSnapshot,
   powertoolsBridge,

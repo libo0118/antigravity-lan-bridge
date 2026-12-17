@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parseAgyPlanAndCredits } = require('../agy-bridge');
+const { parseAgyAccount, parseAgyPlanAndCredits, buildAgyQuotaSnapshot } = require('../agy-bridge');
 
 test('parseAgyPlanAndCredits 正确识别 Google AI Ultra 并过滤旧版 500/50000 占位积分', () => {
   const res = parseAgyPlanAndCredits({
@@ -78,4 +78,50 @@ test('parseAgyPlanAndCredits 正确识别 Google AI Pro/Plus/Free 且保留非�
     flowAvailable: 40,
     flowMonthly: 500,
   });
+});
+
+test('parseAgyAccount 与 buildAgyQuotaSnapshot 正确提取或置空账户信息', () => {
+  assert.deepEqual(
+    parseAgyAccount({
+      userStatus: {
+        name: '  Alice Zhang  ',
+        email: '  alice@example.com  ',
+      },
+    }),
+    { name: 'Alice Zhang', email: 'alice@example.com' }
+  );
+
+  assert.deepEqual(
+    parseAgyAccount({ name: 'OnlyName', email: '   ' }),
+    { name: 'OnlyName', email: null }
+  );
+
+  assert.equal(parseAgyAccount({ userStatus: { name: '  ', email: '' } }), null);
+  assert.equal(parseAgyAccount(null), null);
+
+  const snapWithAccount = buildAgyQuotaSnapshot({
+    userStatusRes: {
+      userStatus: {
+        name: ' Alice ',
+        email: ' alice@example.com ',
+        userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+      },
+    },
+    quotaSummaryRes: null,
+    availModelsRes: null,
+    nowMs: 1700000000000,
+  });
+  assert.deepEqual(snapWithAccount.account, { name: 'Alice', email: 'alice@example.com' });
+
+  const snapNoAccount = buildAgyQuotaSnapshot({
+    userStatusRes: {
+      userStatus: {
+        userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      },
+    },
+    quotaSummaryRes: null,
+    availModelsRes: null,
+    nowMs: 1700000000000,
+  });
+  assert.equal(snapNoAccount.account, null);
 });
