@@ -1196,8 +1196,54 @@ function dbRowToThread(row) {
 
 const LS_TRAJ_TTL_MS = 3000;
 let LS_TRAJ_CACHE = { at: 0, promise: null, data: null };
+let LS_CONV_LIST_CACHE = { at: 0, promise: null, data: null };
 const LS_BGTASK_TTL_MS = 2500;
 let LS_BGTASK_CACHE = { at: 0, promise: null, data: null };
+const LOCAL_ANN_FILE_CACHE = new Map(); // file -> { mtimeMs, size, archived, pinned }
+
+function annotationsDirPath() {
+  return process.env.AGY_ANNOTATIONS_DIR || path.join(os.homedir(), '.gemini', 'antigravity', 'annotations');
+}
+
+function parseAnnotationPbtxt(text) {
+  const s = String(text || '');
+  return {
+    archived: /\barchived\s*:\s*true\b/i.test(s),
+    pinned: /\bpinned\s*:\s*true\b/i.test(s),
+  };
+}
+
+function readLocalAnnotationsMap(dirOverride) {
+  const dir = dirOverride || annotationsDirPath();
+  const out = new Map();
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return out; }
+  const seen = new Set();
+  for (const name of names) {
+    if (!name.endsWith('.pbtxt')) continue;
+    const id = name.slice(0, -6);
+    if (!id) continue;
+    const full = path.join(dir, name);
+    seen.add(full);
+    try {
+      const st = fs.statSync(full);
+      const cached = LOCAL_ANN_FILE_CACHE.get(full);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        out.set(id, { archived: cached.archived, pinned: cached.pinned });
+        continue;
+      }
+      const parsed = parseAnnotationPbtxt(fs.readFileSync(full, 'utf8'));
+      LOCAL_ANN_FILE_CACHE.set(full, { mtimeMs: st.mtimeMs, size: st.size, ...parsed });
+      out.set(id, parsed);
+    } catch { /* 忽略单个损坏或并发删除文件 */ }
+  }
+  if (!dirOverride && LOCAL_ANN_FILE_CACHE.size > seen.size + 64) {
+    for (const k of LOCAL_ANN_FILE_CACHE.keys()) {
+      if (!seen.has(k)) LOCAL_ANN_FILE_CACHE.delete(k);
+    }
+  }
+  return out;
+}
 
 function invalidateBgTaskCache() {
   LS_BGTASK_CACHE = { at: 0, promise: null, data: null };
@@ -1205,6 +1251,7 @@ function invalidateBgTaskCache() {
 
 function invalidateTrajCache() {
   LS_TRAJ_CACHE = { at: 0, promise: null, data: null };
+  LS_CONV_LIST_CACHE = { at: 0, promise: null, data: null };
   invalidateBgTaskCache();
 }
 
@@ -1262,21 +1309,89 @@ async function cachedAllTrajectories(cfg) {
   return p;
 }
 
-// 会话索引：DB（≥2.33 权威）与 GetAllCascadeTrajectories（旧版/已加载）合并。
+async function cachedConversationAnnotations(cfg) {
+  const now = Date.now();
+  if (LS_CONV_LIST_CACHE.data && now - LS_CONV_LIST_CACHE.at < LS_TRAJ_TTL_MS) {
+    return LS_CONV_LIST_CACHE.data;
+  }
+  if (LS_CONV_LIST_CACHE.promise) {
+    return LS_CONV_LIST_CACHE.promise;
+  }
+  const cacheRef = LS_CONV_LIST_CACHE;
+  const fetchAll = async () => {
+    const callList = async (body) => {
+      if (cfg && typeof cfg._convRpc === 'function') {
+        return cfg._convRpc('ListConversations', body);
+      }
+      const ls = await getLS(cfg);
+      if (!ls || !ls.ok || !ls.httpPort) return null;
+      return conversationServiceRpcOnce(ls, 'ListConversations', body);
+    };
+    const byId = new Map();
+    let pageToken = '';
+    for (let page = 0; page < 20; page++) {
+      const body = { pageSize: 100, includeArchived: true };
+      if (pageToken) body.pageToken = pageToken;
+      const res = await callList(body);
+      if (!res || !Array.isArray(res.conversations)) {
+        return page === 0 ? null : byId;
+      }
+      for (const c of res.conversations) {
+        const id = String((c && (c.id || c.conversationId)) || '').trim();
+        if (!id) continue;
+        const ann = (c && c.annotations) || {};
+        byId.set(id, {
+          archived: Boolean(ann.archived),
+          pinned: Boolean(ann.pinned),
+          title: String(ann.title || '').trim(),
+        });
+      }
+      pageToken = String(res.nextPageToken || '').trim();
+      if (!pageToken) break;
+    }
+    return byId;
+  };
+  const p = fetchAll()
+    .then(map => {
+      if (LS_CONV_LIST_CACHE === cacheRef) {
+        LS_CONV_LIST_CACHE = { at: Date.now(), promise: null, data: map };
+      }
+      return map;
+    })
+    .catch(() => {
+      if (LS_CONV_LIST_CACHE === cacheRef) {
+        LS_CONV_LIST_CACHE = { at: Date.now(), promise: null, data: null };
+      }
+      return null;
+    });
+  cacheRef.promise = p;
+  return p;
+}
+
+// 会话索引：DB（≥2.33 权威）与 GetAllCascadeTrajectories（旧版/已加载）及 ConversationService 归档/置顶状态合并。
 // 子代理会话（nestingDepth>0 或 trajectoryMetadata.rootConversationId 不同）不单独成线程，
 // 而是并入父会话的时间线（见 threadState）。
 async function sessionIndex(cfg) {
   const byId = new Map();
+  const localAnn = readLocalAnnotationsMap(cfg && cfg._annotationsDir);
   const rows = await dbSummaries();
   if (rows) {
     for (const row of rows) {
       const t = dbRowToThread(row);
-      if (t) byId.set(t.id, t);
+      if (t) {
+        const ann = localAnn.get(t.id);
+        t.archived = Boolean(ann && ann.archived);
+        t.pinned = Boolean(ann && ann.pinned);
+        byId.set(t.id, t);
+      }
     }
   }
-  try {
-    const r = await cachedAllTrajectories(cfg);
-    const sums = r.trajectorySummaries || {};
+  const [trajRes, convAnnMap] = await Promise.all([
+    cachedAllTrajectories(cfg).catch(() => null),
+    cachedConversationAnnotations(cfg).catch(() => null),
+  ]);
+  if (trajRes && trajRes.trajectorySummaries) {
+    const sums = trajRes.trajectorySummaries;
     for (const [cascadeId, s] of Object.entries(sums)) {
       const md = s.trajectoryMetadata || {};
       const rootId = md.rootConversationId || cascadeId;
@@ -1285,9 +1400,13 @@ async function sessionIndex(cfg) {
       const ws = (s.workspaces && s.workspaces[0] && s.workspaces[0].workspaceFolderAbsoluteUri) || '';
       const title = (s.annotations && s.annotations.title) || s.summary || '';
       const permissionPreset = (s.annotations && s.annotations.permissionPreset) || '';
+      const hasPinned = Boolean(s.annotations && Object.prototype.hasOwnProperty.call(s.annotations, 'pinned'));
+      const hasArchived = Boolean(s.annotations && Object.prototype.hasOwnProperty.call(s.annotations, 'archived'));
       const pinned = Boolean(s.annotations && s.annotations.pinned);
+      const archived = Boolean(s.annotations && s.annotations.archived);
       let cwd = ws.replace(/^file:\/\//, '').replace(/^\/([a-zA-Z]:)/, '$1');
       if (!cwd && md.projectId && md.projectId !== 'outside-of-project') cwd = projectFolder(md.projectId);
+      const local = localAnn.get(cascadeId);
       const fresh = {
         id: cascadeId,
         parentId: rootId !== cascadeId ? rootId : '',
@@ -1297,7 +1416,8 @@ async function sessionIndex(cfg) {
         trajectoryType,
         title: shortTitle(title || ''),
         permissionPreset,
-        pinned,
+        pinned: hasPinned ? pinned : Boolean(local && local.pinned),
+        archived: hasArchived ? archived : Boolean(local && local.archived),
         cwd,
         projectId: md.projectId || '',
         createdAt: s.createdTime || md.createdAt || null,
@@ -1315,7 +1435,8 @@ async function sessionIndex(cfg) {
           trajectoryType: fresh.trajectoryType || old.trajectoryType || '',
           title: (fresh.title && fresh.title.length > 1) ? fresh.title : old.title,
           permissionPreset: fresh.permissionPreset || old.permissionPreset || '',
-          pinned: fresh.pinned,
+          pinned: hasPinned ? fresh.pinned : Boolean(old.pinned),
+          archived: hasArchived ? fresh.archived : Boolean(old.archived),
           cwd: old.cwd || fresh.cwd,
           projectId: old.projectId || fresh.projectId,
           updatedAt: String(fresh.updatedAt || '') > String(old.updatedAt || '') ? fresh.updatedAt : old.updatedAt,
@@ -1325,16 +1446,30 @@ async function sessionIndex(cfg) {
         }
         : fresh);
     }
-  } catch { /* 新版本该接口可能只给少量会话，DB 已经覆盖 */ }
+  }
+  if (convAnnMap && convAnnMap.size) {
+    for (const [id, t] of byId.entries()) {
+      const ann = convAnnMap.get(id);
+      if (!ann) continue;
+      t.archived = Boolean(ann.archived);
+      t.pinned = Boolean(ann.pinned);
+      if (ann.title && ann.title.length > 1) {
+        t.title = shortTitle(ann.title);
+      }
+    }
+  }
   return [...byId.values()];
 }
 
-async function listThreads(cfg, limit) {
+async function listThreads(cfg, limit, opts = {}) {
+  const includeArchived = Boolean(opts && opts.includeArchived);
   const all = await sessionIndex(cfg);
-  const threads = all.filter(t => !t.isSub && !t.isSideQuestion && !goneHas(t.id)).map(t => ({
-    id: t.id, title: t.title, cwd: t.cwd, status: t.running ? 'running' : 'idle',
-    model: null, updatedAt: t.updatedAt,
-  }));
+  const threads = all
+    .filter(t => !t.isSub && !t.isSideQuestion && !goneHas(t.id) && (includeArchived || !t.archived))
+    .map(t => ({
+      id: t.id, title: t.title, cwd: t.cwd, status: t.running ? 'running' : 'idle',
+      model: null, updatedAt: t.updatedAt, archived: Boolean(t.archived), pinned: Boolean(t.pinned),
+    }));
   threads.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   return limit ? threads.slice(0, limit) : threads;
 }
@@ -4904,7 +5039,9 @@ async function handleV2Route(req, res, cfg, route, url, s) {
   if (req.method === 'GET' && route === '/api/v2/threads') {
     const q = url.searchParams.get('q') || '';
     const limit = Number(url.searchParams.get('limit')) || 100;
-    return send(res, 200, await v2Engine().listThreadsV2(cfg, { q, limit }), {}, { etag: true });
+    const rawArch = url.searchParams.get('includeArchived') || url.searchParams.get('archived') || '';
+    const includeArchived = rawArch === '1' || rawArch === 'true';
+    return send(res, 200, await v2Engine().listThreadsV2(cfg, { q, limit, includeArchived }), {}, { etag: true });
   }
   if (req.method === 'GET' && route === '/api/v2/slash-commands') {
     const threadId = String(url.searchParams.get('threadId') || '').trim();
@@ -5680,7 +5817,9 @@ async function handle(req, res, cfg) {
     }
     if (route === '/remote/threads') {
       // Codey 前端期待裸数组：[{id,title,cwd,updatedAt,running}]
-      const threads = await listThreads(cfg, Number(url.searchParams.get('limit')) || cfg.ui.defaultThreadListLimit);
+      const rawArch = url.searchParams.get('includeArchived') || url.searchParams.get('archived') || '';
+      const includeArchived = rawArch === '1' || rawArch === 'true';
+      const threads = await listThreads(cfg, Number(url.searchParams.get('limit')) || cfg.ui.defaultThreadListLimit, { includeArchived });
       return send(res, 200, threads.map(t => ({
         id: t.id, title: t.title, cwd: t.cwd, updatedAt: toMs(t.updatedAt),
         running: t.status === 'running' || t.running === true,
@@ -7547,6 +7686,8 @@ module.exports = {
   applyPermission,
   syncConversationPermissionPreset,
   setConversationPinned,
+  parseAnnotationPbtxt,
+  readLocalAnnotationsMap,
   uploadsDir,
   sanitizeUploadFilename,
   normalizeUploadedFiles,

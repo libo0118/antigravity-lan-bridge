@@ -2264,6 +2264,7 @@ function createTimelineV2(deps) {
   async function listThreadsV2(cfg, opts = {}) {
     const q = String((opts && opts.q) || '').trim().toLowerCase();
     const limit = Number(opts && opts.limit) || 100;
+    const includeArchived = Boolean(opts && opts.includeArchived);
     const [all, bgRes] = await Promise.all([
       sessionIndex(cfg),
       typeof listBackgroundTasks === 'function'
@@ -2318,7 +2319,7 @@ function createTimelineV2(deps) {
         if (t.running) runningSubCounts.set(p, (runningSubCounts.get(p) || 0) + 1);
       }
     }
-    let threads = all.filter(t => !t.isSub && !t.isSideQuestion && !goneHas(t.id)).map(t => {
+    let threads = all.filter(t => !t.isSub && !t.isSideQuestion && !goneHas(t.id) && (includeArchived || !t.archived)).map(t => {
       const pm = resolveProjectMeta(projectsRaw, t.projectId, t.cwd);
       const runningSubCount = runningSubCounts.get(t.id) || 0;
       const sw = typeof getSwarmSummary === 'function' ? getSwarmSummary(t.id) : null;
@@ -2327,6 +2328,7 @@ function createTimelineV2(deps) {
         id: t.id,
         title: t.title,
         pinned: Boolean(t.pinned),
+        archived: Boolean(t.archived),
         cwd: t.cwd || '',
         projectId: pm.projectId,
         projectName: pm.projectName,
