@@ -149,7 +149,7 @@ const DEFAULTS = {
   },
   allowCidrs: ['192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '127.0.0.1/32'],
   denyCidrs: ['169.254.0.0/16'],
-  languageServer: { httpsPort: 0, csrfToken: '', version: '' },
+  languageServer: { httpsPort: 0, httpPort: 0, protocol: 'https', csrfToken: '', version: '' },
   ui: { title: 'Antigravity 远程', theme: 'dark', defaultThreadListLimit: 50 },
 };
 
@@ -629,8 +629,9 @@ function resetLsCacheForTest() {
   LS_SWITCHING = null;
 }
 
-// Antigravity ≥ 2.33 把真实的 https RPC 端口写进 daemon 目录：
+// Antigravity ≥ 2.33 把真实的 RPC 端口写进 daemon 目录：
 //   ~/.gemini/antigravity/daemon/hub_<httpPort>.json 或 ls_<hash>.json → {pid, httpsPort, httpPort, lsVersion, csrfToken}
+//   其中 ≥ 2.42 在 loopback 仅监听明文 httpPort（httpsPort=0），需同时兼容 https 与 http 两种协议。
 // Windows SSH 远程实例还会持续刷新同前缀的 .lease 心跳文件；按 max(jsonMtime, leaseMtime) 排序，
 // 让最新启动或有活跃 SSH 租约的实例自然排在最前。
 function hubFiles(daemonDir) {
@@ -656,19 +657,37 @@ function readHubDaemon(opts) {
   for (const f of hubFiles(daemonDir)) {
     let info = null;
     try { info = readJSON(f, null); } catch { info = null; }
-    if (!info || !info.httpsPort) continue;
+    if (!info) continue;
+    const httpsPort = Number(info.httpsPort) || 0;
+    const httpPort = Number(info.httpPort) || 0;
+    if (!httpsPort && !httpPort) continue;
     const pid = Number(info.pid) || 0;
     if (pid && !isPidAlive(pid)) continue;
+    const protocol = httpsPort ? 'https' : 'http';
+    const port = httpsPort || httpPort;
     return {
       pid,
-      port: Number(info.httpsPort),
-      httpPort: Number(info.httpPort) || 0,
+      port,
+      protocol,
+      httpsPort,
+      httpPort,
       csrfToken: info.csrfToken || '',
       version: info.lsVersion || '',
       hubFile: f,
     };
   }
   return null;
+}
+
+function lsTargetPort(ls) {
+  if (!ls) return 0;
+  return Number(ls.rpcPort || (ls.protocol === 'http' ? ls.httpPort : ls.httpsPort) || ls.httpsPort || ls.httpPort || ls.port) || 0;
+}
+
+function lsTargetProtocol(ls) {
+  if (!ls) return 'https';
+  if (ls.protocol === 'http' || ls.protocol === 'https') return ls.protocol;
+  return (!Number(ls.httpsPort) && Number(ls.httpPort)) ? 'http' : 'https';
 }
 
 function psCommandLines() {
@@ -701,15 +720,20 @@ function psCommandLines() {
   });
 }
 
-function probeCsrfPort(port, csrfToken) {
+function probeCsrfPort(port, csrfToken, protocol = 'https') {
   return new Promise(resolve => {
+    if (!port) return resolve(false);
     const payload = '{}';
-    const req = https.request({
+    const useHttp = protocol === 'http';
+    const mod = useHttp ? http : https;
+    const reqOpts = {
       host: '127.0.0.1', port,
       path: '/exa.language_server_pb.LanguageServerService/GetStatus',
-      method: 'POST', rejectUnauthorized: false, timeout: 3000,
+      method: 'POST', timeout: 3000,
       headers: { 'content-type': 'application/json', 'content-length': 2, 'x-codeium-csrf-token': csrfToken || '' },
-    }, res => {
+    };
+    if (!useHttp) reqOpts.rejectUnauthorized = false;
+    const req = mod.request(reqOpts, res => {
       let b = ''; res.setEncoding('utf8');
       res.on('data', d => b += d);
       res.on('end', () => resolve(res.statusCode === 200));
@@ -720,6 +744,19 @@ function probeCsrfPort(port, csrfToken) {
   });
 }
 
+async function probeHubTarget(hub, probe = probeCsrfPort) {
+  if (!hub) return null;
+  const httpsPort = Number(hub.httpsPort) || (hub.protocol !== 'http' ? (Number(hub.port) || 0) : 0);
+  const httpPort = Number(hub.httpPort) || (hub.protocol === 'http' ? (Number(hub.port) || 0) : 0);
+  if (httpsPort && await probe(httpsPort, hub.csrfToken, 'https')) {
+    return { ...hub, port: httpsPort, protocol: 'https', httpsPort, httpPort };
+  }
+  if (httpPort && await probe(httpPort, hub.csrfToken, 'http')) {
+    return { ...hub, port: httpPort, protocol: 'http', httpsPort, httpPort };
+  }
+  return null;
+}
+
 async function scanForRpc(csrfToken, from, to, concurrency = 128) {
   const ports = [];
   for (let p = from; p <= to; p++) ports.push(p);
@@ -727,7 +764,7 @@ async function scanForRpc(csrfToken, from, to, concurrency = 128) {
   const run = async () => {
     while (ports.length && !found) {
       const port = ports.shift();
-      if (await probeCsrfPort(port, csrfToken)) { found = port; return; }
+      if (await probeCsrfPort(port, csrfToken, 'https')) { found = port; return; }
     }
   };
   await Promise.all(Array.from({ length: concurrency }, run));
@@ -735,8 +772,10 @@ async function scanForRpc(csrfToken, from, to, concurrency = 128) {
 }
 
 async function discoverLanguageServer(cfg) {
-  const hub = readHubDaemon();
-  if (hub && hub.port && await probeCsrfPort(hub.port, hub.csrfToken)) return hub;
+  const probe = (cfg && cfg._probeCsrfPort) || probeCsrfPort;
+  const hub = readHubDaemon(cfg && cfg._daemonOpts);
+  const probedHub = await probeHubTarget(hub, probe);
+  if (probedHub) return probedHub;
   const procs = await psCommandLines();
   const parsed = procs.map(({ pid, cmd }) => {
     const port = /--https_server_port[= ]+(\d+)/.exec(cmd);
@@ -748,13 +787,23 @@ async function discoverLanguageServer(cfg) {
   if (!parsed.length) return null;
   for (const c of parsed) {
     c.port = 0; // 命令行里恒为 0（运行时分配），真实端口靠探测
-    // 1) 上次记住的端口
-    const remembered = cfg && cfg.languageServer && cfg.languageServer.httpsPort;
-    if (remembered && await probeCsrfPort(remembered, c.csrfToken)) return { ...c, port: remembered };
+    // 1) 上次记住的端口（兼容 https 与 v2.42+ http）
+    const remCfg = cfg && cfg.languageServer;
+    const remProto = lsTargetProtocol(remCfg);
+    const remPort = lsTargetPort(remCfg);
+    if (remPort && await probe(remPort, c.csrfToken, remProto)) {
+      return {
+        ...c,
+        port: remPort,
+        protocol: remProto,
+        httpsPort: remProto === 'https' ? remPort : 0,
+        httpPort: remProto === 'http' ? remPort : (Number(remCfg && remCfg.httpPort) || 0),
+      };
+    }
     // 2) 常见端口段扫描（≥2.33 会落在 9xxx，旧版落在 2545x 一带）
     for (const [from, to] of [[9000, 10000], [25400, 25600], [49152, 49251]]) {
       const port = await scanForRpc(c.csrfToken, from, to);
-      if (port) return { ...c, port };
+      if (port) return { ...c, port, protocol: 'https', httpsPort: port, httpPort: 0 };
     }
   }
   return null;
@@ -762,12 +811,20 @@ async function discoverLanguageServer(cfg) {
 
 function persistLanguageServer(cfg, hub) {
   if (cfg && cfg._skipPersistLS) return;
-  const prevPort = cfg && cfg.languageServer && cfg.languageServer.httpsPort;
-  const prevToken = cfg && cfg.languageServer && cfg.languageServer.csrfToken;
-  if (prevPort === hub.port && prevToken === hub.csrfToken) return;
+  const protocol = lsTargetProtocol(hub);
+  const httpsPort = Number(hub.httpsPort) || (protocol === 'https' ? (Number(hub.port) || 0) : 0);
+  const httpPort = Number(hub.httpPort) || (protocol === 'http' ? (Number(hub.port) || 0) : 0);
+  const prev = (cfg && cfg.languageServer) || {};
+  if (
+    prev.httpsPort === httpsPort &&
+    (prev.httpPort || 0) === httpPort &&
+    (prev.protocol || 'https') === protocol &&
+    prev.csrfToken === hub.csrfToken &&
+    (prev.version || '') === (hub.version || '')
+  ) return;
   try {
     const saved = deepMerge(readJSON(P.config(), {}), {
-      languageServer: { httpsPort: hub.port, csrfToken: hub.csrfToken, version: hub.version },
+      languageServer: { httpsPort, httpPort, protocol, csrfToken: hub.csrfToken, version: hub.version },
     });
     writeJSON(P.config(), saved);
   } catch { /* 只读目录忽略 */ }
@@ -778,22 +835,28 @@ async function maybeSwitchToNewerHub(cfg) {
   const probe = (cfg && cfg._probeCsrfPort) || probeCsrfPort;
   const hub = readHubDaemon(daemonOpts);
   if (!hub || !LS || !LS.ok) return LS;
-  if (hub.port === LS.httpsPort && (hub.csrfToken || '') === (LS.csrfToken || '')) return LS;
-  if (!await probe(hub.port, hub.csrfToken)) return LS;
-  const prevPort = LS.httpsPort;
+  const curPort = lsTargetPort(LS);
+  const curProto = lsTargetProtocol(LS);
+  if (hub.port === curPort && (hub.protocol || 'https') === curProto && (hub.csrfToken || '') === (LS.csrfToken || '')) {
+    return LS;
+  }
+  const probed = await probeHubTarget(hub, probe);
+  if (!probed) return LS;
   const prevPid = LS.pid || '?';
   LS = {
     ok: true,
-    httpsPort: hub.port,
-    httpPort: hub.httpPort || 0,
-    csrfToken: hub.csrfToken || '',
-    version: hub.version || '',
-    pid: hub.pid || 0,
-    hubFile: hub.hubFile || '',
+    protocol: probed.protocol,
+    rpcPort: probed.port,
+    httpsPort: probed.httpsPort,
+    httpPort: probed.httpPort,
+    csrfToken: probed.csrfToken || '',
+    version: probed.version || '',
+    pid: probed.pid || 0,
+    hubFile: probed.hubFile || '',
   };
-  persistLanguageServer(cfg, hub);
+  persistLanguageServer(cfg, probed);
   invalidateLsRuntimeCaches();
-  log(`检测到更新的语言服务，自动切换：127.0.0.1:${prevPort} (pid ${prevPid}) → 127.0.0.1:${hub.port} (pid ${hub.pid || '?'}，版本 ${hub.version || '?'})`);
+  log(`检测到更新的语言服务，自动切换：${curProto}://127.0.0.1:${curPort} (pid ${prevPid}) → ${LS.protocol}://127.0.0.1:${LS.rpcPort} (pid ${LS.pid || '?'}，版本 ${LS.version || '?'})`);
   return LS;
 }
 
@@ -808,7 +871,7 @@ async function getLS(cfg) {
     if (now - LS_CHECKED_AT < refreshMs) return LS;
     LS_CHECKED_AT = now;
     if (LS.pid && !isPidAlive(LS.pid)) {
-      log(`当前语言服务进程已退出（pid ${LS.pid}，端口 ${LS.httpsPort}），重新探测 daemon/*.json`);
+      log(`当前语言服务进程已退出（pid ${LS.pid}，端口 ${lsTargetPort(LS)}），重新探测 daemon/*.json`);
       LS = null;
       LS_FAILED_AT = 0;
     } else {
@@ -820,29 +883,42 @@ async function getLS(cfg) {
   }
   if (LS && !LS.ok && now - LS_FAILED_AT < LS_RETRY_MS) return LS;
   let found = null;
-  // 0) Antigravity ≥ 2.33：daemon/hub_*.json 或 ls_*.json 直接给出 httpsPort 与 csrfToken
+  // 0) Antigravity ≥ 2.33：daemon/hub_*.json 或 ls_*.json 直接给出 httpsPort / httpPort 与 csrfToken
   const hub = readHubDaemon(daemonOpts);
-  if (hub && await probe(hub.port, hub.csrfToken)) {
-    found = hub;
-    persistLanguageServer(cfg, hub);
+  const probedHub = await probeHubTarget(hub, probe);
+  if (probedHub) {
+    found = probedHub;
+    persistLanguageServer(cfg, probedHub);
   }
-  const remembered = cfg && cfg.languageServer && cfg.languageServer.httpsPort;
-  if (!found && remembered && await probe(remembered, (cfg.languageServer && cfg.languageServer.csrfToken) || '')) {
-    found = { ...cfg.languageServer, port: remembered };
+  const remCfg = cfg && cfg.languageServer;
+  const remProto = lsTargetProtocol(remCfg);
+  const remPort = lsTargetPort(remCfg);
+  if (!found && remPort && await probe(remPort, (remCfg && remCfg.csrfToken) || '', remProto)) {
+    found = {
+      ...remCfg,
+      port: remPort,
+      protocol: remProto,
+      httpsPort: remProto === 'https' ? remPort : 0,
+      httpPort: remProto === 'http' ? remPort : (Number(remCfg && remCfg.httpPort) || 0),
+    };
   }
   if (!found && !(cfg && cfg._skipProcessScan)) {
     found = await discoverLanguageServer(cfg);
     if (found) persistLanguageServer(cfg, found);
   }
   if (!found) {
-    LS = { ok: false, error: '未发现 language_server.exe（Antigravity 未运行？）' };
+    LS = { ok: false, error: '未发现 language_server（Antigravity 未运行？）' };
     LS_FAILED_AT = now;
     return LS;
   }
+  const protocol = lsTargetProtocol(found);
+  const rpcPort = lsTargetPort(found);
   LS = {
     ok: true,
-    httpsPort: found.port || found.httpsPort,
-    httpPort: found.httpPort || 0,
+    protocol,
+    rpcPort,
+    httpsPort: Number(found.httpsPort) || (protocol === 'https' ? rpcPort : 0),
+    httpPort: Number(found.httpPort) || (protocol === 'http' ? rpcPort : 0),
     csrfToken: found.csrfToken || '',
     version: found.version || '',
     pid: found.pid || 0,
@@ -855,20 +931,25 @@ async function getLS(cfg) {
 function lsRpcOnce(ls, method, body) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body || {});
-    const req = https.request(
-      {
-        host: '127.0.0.1',
-        port: ls.httpsPort,
-        path: `/exa.language_server_pb.LanguageServerService/${method}`,
-        method: 'POST',
-        rejectUnauthorized: false,
-        headers: {
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(payload),
-          'x-codeium-csrf-token': ls.csrfToken || '',
-        },
-        timeout: 20000,
+    const protocol = lsTargetProtocol(ls);
+    const useHttp = protocol === 'http';
+    const port = lsTargetPort(ls);
+    const mod = useHttp ? http : https;
+    const reqOpts = {
+      host: '127.0.0.1',
+      port,
+      path: `/exa.language_server_pb.LanguageServerService/${method}`,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        'x-codeium-csrf-token': ls.csrfToken || '',
       },
+      timeout: 20000,
+    };
+    if (!useHttp) reqOpts.rejectUnauthorized = false;
+    const req = mod.request(
+      reqOpts,
       res => {
         let buf = '';
         res.setEncoding('utf8');
@@ -7052,7 +7133,7 @@ function startSidecarUiServer(cfg, info) {
           lanUrls: lanAddressList(info.port, cfg.basePath),
           routes: { studio: '/', classic: '/classic', dsh: '/dsh' },
           proxy: px,
-          languageServer: ls && ls.ok ? { ok: true, httpsPort: ls.httpsPort, version: ls.version || '' } : { ok: false, error: (ls && ls.error) || '未连接' },
+          languageServer: ls && ls.ok ? { ok: true, protocol: lsTargetProtocol(ls), port: lsTargetPort(ls), httpsPort: ls.httpsPort || 0, httpPort: ls.httpPort || 0, version: ls.version || '' } : { ok: false, error: (ls && ls.error) || '未连接' },
           auth: { username: (auth && auth.username) || 'admin' },
           activeSessions, recentThreads,
           security: panelSecurityView(cfg),
@@ -7126,7 +7207,7 @@ async function cmdServe() {
   for (const a of addrs) log(`局域网地址：${a}`);
   const uiServer = startSidecarUiServer(cfg, { port, startedAt, startedMs });
   const ls = await getLS(cfg);
-  log(ls.ok ? `语言服务：127.0.0.1:${ls.httpsPort}（版本 ${ls.version || '未知'}）` : `语言服务：${ls.error}`);
+  log(ls.ok ? `语言服务：${lsTargetProtocol(ls)}://127.0.0.1:${lsTargetPort(ls)}（版本 ${ls.version || '未知'}）` : `语言服务：${ls.error}`);
   const updater = getAgyUpdater(cfg);
   updater.startScheduler();
   const qStore = getQueuedStore();
@@ -7247,7 +7328,7 @@ async function cmdStatus() {
     app: APP, version: VERSION, dataDir: DATA,
     configuredPort: cfg.port, host: cfg.host, runtime: rt,
     auth: auth ? { username: auth.username, iterations: auth.iterations, createdAt: auth.createdAt, rotatedAt: auth.rotatedAt } : null,
-    languageServer: ls.ok ? { httpsPort: ls.httpsPort, version: ls.version } : { error: ls.error },
+    languageServer: ls.ok ? { protocol: lsTargetProtocol(ls), port: lsTargetPort(ls), httpsPort: ls.httpsPort || 0, httpPort: ls.httpPort || 0, version: ls.version } : { error: ls.error },
     sessions: Object.keys(loadSessions()).length,
   }, null, 2));
 }
@@ -7458,6 +7539,8 @@ module.exports = {
   nextWsV2LoadEarlierWindow,
   hubFiles,
   readHubDaemon,
+  probeCsrfPort,
+  lsRpcOnce,
   getLS,
   resetLsCacheForTest,
   readHostDefaultPermissionMode,

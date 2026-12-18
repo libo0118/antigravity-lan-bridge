@@ -6,9 +6,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const http = require('node:http');
+
 const {
   hubFiles,
   readHubDaemon,
+  probeCsrfPort,
+  lsRpcOnce,
   getLS,
   resetLsCacheForTest,
 } = require('../agy-bridge');
@@ -117,4 +121,69 @@ test('getLS 在刷新窗口后检测到更新的健康 LS 自动热切换，失�
   assert.equal(ls5.ok, true);
   assert.equal(ls5.httpsPort, 42365);
   assert.equal(ls5.pid, 1001);
+});
+
+test('v2.42+ 纯 HTTP 语言服务（httpsPort=0, httpPort>0）自动发现、探活与 lsRpcOnce 真实调用', async t => {
+  resetLsCacheForTest();
+  t.after(() => resetLsCacheForTest());
+
+  const dir = makeTempDaemonDir(t);
+  let lastCsrf = '';
+  const mockLs = http.createServer((req, res) => {
+    lastCsrf = req.headers['x-codeium-csrf-token'] || '';
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetStatus') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ trajectorySummaries: { 't-242': { summary: 'v2.42 ok' } } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => mockLs.listen(0, '127.0.0.1', resolve));
+  const httpPort = mockLs.address().port;
+  t.after(() => {
+    mockLs.closeAllConnections?.();
+    return new Promise(resolve => mockLs.close(resolve));
+  });
+
+  const base = Math.floor(Date.now() / 1000) - 60;
+  writeDaemonFile(
+    dir,
+    'ls_14b5b8b4e06bc747.json',
+    { pid: process.pid, httpsPort: 0, httpPort, lspPort: 0, lsVersion: '2.42.0', csrfToken: 'tok-242' },
+    base + 10,
+    base + 20
+  );
+
+  const picked = readHubDaemon({ daemonDir: dir, isPidAlive: pid => pid === process.pid });
+  assert.equal(picked.protocol, 'http');
+  assert.equal(picked.port, httpPort);
+  assert.equal(picked.httpsPort, 0);
+  assert.equal(picked.httpPort, httpPort);
+  assert.equal(picked.version, '2.42.0');
+
+  assert.equal(await probeCsrfPort(httpPort, 'tok-242', 'http'), true);
+
+  const cfg = {
+    languageServer: {},
+    _skipPersistLS: true,
+    _skipProcessScan: true,
+    _daemonOpts: { daemonDir: dir, isPidAlive: pid => pid === process.pid },
+  };
+  const ls = await getLS(cfg);
+  assert.equal(ls.ok, true);
+  assert.equal(ls.protocol, 'http');
+  assert.equal(ls.rpcPort, httpPort);
+  assert.equal(ls.httpsPort, 0);
+  assert.equal(ls.httpPort, httpPort);
+  assert.equal(ls.version, '2.42.0');
+
+  const out = await lsRpcOnce(ls, 'GetAllCascadeTrajectories', {});
+  assert.equal(lastCsrf, 'tok-242');
+  assert.equal(out.trajectorySummaries['t-242'].summary, 'v2.42 ok');
 });
