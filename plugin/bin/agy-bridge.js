@@ -2451,6 +2451,64 @@ const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
 const UPLOAD_MAX_SINGLE_CHUNK_BYTES = 16 * 1024 * 1024;
 const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const CHUNK_UPLOADS = new Map();
+const UPLOAD_TICKET_TTL_MS = 15 * 60 * 1000;
+const UPLOAD_TICKET_MAX_LIFE_MS = 2 * 60 * 60 * 1000;
+const UPLOAD_TICKETS = new Map();
+
+function pruneExpiredUploadTickets(now = Date.now()) {
+  for (const [key, rec] of UPLOAD_TICKETS.entries()) {
+    if (!rec || !(now < rec.expiresAt && now < rec.maxExpiresAt)) {
+      UPLOAD_TICKETS.delete(key);
+    }
+  }
+}
+
+function issueUploadTicket() {
+  const now = Date.now();
+  pruneExpiredUploadTickets(now);
+  const ticket = crypto.randomBytes(32).toString('hex');
+  const rec = {
+    ticket,
+    createdAt: now,
+    expiresAt: now + UPLOAD_TICKET_TTL_MS,
+    maxExpiresAt: now + UPLOAD_TICKET_MAX_LIFE_MS,
+  };
+  UPLOAD_TICKETS.set(ticket, rec);
+  return {
+    ticket,
+    expiresAt: rec.expiresAt,
+    chunkSize: UPLOAD_CHUNK_SIZE,
+    maxBytes: MAX_UPLOAD_FILE_BYTES,
+  };
+}
+
+function verifyUploadTicket(rawTicket, { touch = true } = {}) {
+  const t = String(rawTicket || '').trim();
+  if (!t) return null;
+  const rec = UPLOAD_TICKETS.get(t);
+  if (!rec) return null;
+  const now = Date.now();
+  if (!(now < rec.expiresAt && now < rec.maxExpiresAt)) {
+    UPLOAD_TICKETS.delete(t);
+    return null;
+  }
+  if (touch) {
+    rec.expiresAt = Math.min(rec.maxExpiresAt, now + UPLOAD_TICKET_TTL_MS);
+  }
+  return rec;
+}
+
+function isUploadTicketRoute(method, route) {
+  const m = String(method || '').toUpperCase();
+  const r = String(route || '');
+  if (m === 'GET' && r === '/api/v2/uploads/ping') return true;
+  if (m === 'POST' && r === '/api/v2/uploads') return true;
+  if (m === 'POST' && r === '/api/v2/uploads/init') return true;
+  if (m === 'POST' && /^\/api\/v2\/uploads\/([a-f0-9_-]{8,64})\/chunk$/i.test(r)) return true;
+  if (m === 'POST' && /^\/api\/v2\/uploads\/([a-f0-9_-]{8,64})\/complete$/i.test(r)) return true;
+  if (m === 'DELETE' && /^\/api\/v2\/uploads\/([a-f0-9_-]{8,64})$/i.test(r)) return true;
+  return false;
+}
 
 function sanitizeUploadFilename(rawName) {
   const base = path.basename(String(rawName || 'file.bin').replace(/\\/g, '/'))
@@ -4823,6 +4881,9 @@ async function fetchAgyQuota(cfg, { force = false } = {}) {
 
 async function handleV2Route(req, res, cfg, route, url, s) {
   if (res && !res.req && req) res.req = req;
+  if (s && s.ticketOnly && !isUploadTicketRoute(req.method, route)) {
+    return fail(res, 403, '上传票据仅限上传接口使用');
+  }
   if (req.method === 'GET' && route === '/api/v2/swarm-ui') {
     const secCtx = req && req._secCtx;
     let safePath = '/' + String((url && url.pathname) || route).replace(/^\/+/, '').replace(/\/+$/, '');
@@ -5121,8 +5182,22 @@ async function handleV2Route(req, res, cfg, route, url, s) {
       throw e;
     }
   }
-  if (req.method === 'POST' && route === '/api/v2/uploads') {
+  if (req.method === 'GET' && route === '/api/v2/uploads/ping') {
+    return send(res, 200, {
+      status: 'ok',
+      uploadTicket: Boolean(s && s.ticketOnly),
+      chunkSize: UPLOAD_CHUNK_SIZE,
+    });
+  }
+  if (req.method === 'POST' && route === '/api/v2/uploads/ticket') {
+    if (!s) return fail(res, 401, '登录已失效，请重新登录');
+    if (s.ticketOnly) return fail(res, 403, '上传票据不可用于重新签发票据');
     if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止签发上传票据');
+    return send(res, 200, { status: 'ok', ...issueUploadTicket() });
+  }
+  if (req.method === 'POST' && route === '/api/v2/uploads') {
+    if (!(s && s.ticketOnly) && !verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
     const rawName = url.searchParams.get('name') || req.headers['x-file-name'] || 'attachment.bin';
     const rawMime = url.searchParams.get('mime') || req.headers['content-type'] || 'application/octet-stream';
@@ -5134,7 +5209,7 @@ async function handleV2Route(req, res, cfg, route, url, s) {
     }
   }
   if (req.method === 'POST' && route === '/api/v2/uploads/init') {
-    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (!(s && s.ticketOnly) && !verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
     let body;
     try { body = await readBody(req); } catch { return fail(res, 400, '请求体不是 JSON'); }
@@ -5147,7 +5222,7 @@ async function handleV2Route(req, res, cfg, route, url, s) {
   }
   const mChunk = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})\/chunk$/i.exec(route);
   if (req.method === 'POST' && mChunk) {
-    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (!(s && s.ticketOnly) && !verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
     const offset = url.searchParams.get('offset') ?? req.headers['x-upload-offset'] ?? '0';
     try {
@@ -5162,7 +5237,7 @@ async function handleV2Route(req, res, cfg, route, url, s) {
   }
   const mComplete = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})\/complete$/i.exec(route);
   if (req.method === 'POST' && mComplete) {
-    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (!(s && s.ticketOnly) && !verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止上传文件');
     try {
       const saved = completeChunkUpload(mComplete[1]);
@@ -5173,7 +5248,7 @@ async function handleV2Route(req, res, cfg, route, url, s) {
   }
   const mAbort = /^\/api\/v2\/uploads\/([0-9a-f]{16,40})$/i.exec(route);
   if (req.method === 'DELETE' && mAbort) {
-    if (!verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
+    if (!(s && s.ticketOnly) && !verifyWriteCsrf(req, s)) return fail(res, 403, 'CSRF 校验失败，请刷新页面重试');
     if (s && s.role === 'readonly') return fail(res, 403, '当前为只读访问密钥，禁止取消上传');
     abortChunkUpload(mAbort[1]);
     return send(res, 200, { status: 'ok' });
@@ -5632,14 +5707,34 @@ async function handle(req, res, cfg) {
     audit(req, 'deny-cidr', `socket=${ctx.socketIp}`);
     return fail(res, 403, '来源地址不在允许的局域网段内');
   }
-  if (!sec.verifyOriginSecret(req, cfg, ctx)) {
-    audit(req, 'deny-origin-secret', `socket=${ctx.socketIp}`);
-    return send(res, 403, { status: 'failed', code: 'origin_secret_invalid', message: '反代回源密钥校验失败' });
-  }
 
   const url = new URL(req.url, 'http://localhost');
   const prefix = ctx.prefix || '';
   const route = ctx.route || '/';
+
+  // 局域网直传短期单用途票据（仅放行 6 个上传端点，绕过 originSecret 与 sessionOf）
+  const rawUploadTicket = String((req.headers && req.headers['x-upload-ticket']) || '').trim();
+  if (isUploadTicketRoute(req.method, route) && rawUploadTicket) {
+    const ticketRec = verifyUploadTicket(rawUploadTicket);
+    if (!ticketRec) {
+      audit(req, 'deny-upload-ticket', route);
+      return fail(res, 401, '上传票据无效或已过期');
+    }
+    const ticketSession = { role: 'upload_ticket', ticketOnly: true, csrf: '' };
+    try {
+      const handled = await handleV2Route(req, res, cfg, route, url, ticketSession);
+      if (handled !== false) return handled;
+    } catch (e) {
+      log(`上传票据请求失败 ${route}: ${e.message}`);
+      return fail(res, 502, e.message);
+    }
+    return fail(res, 404, 'not found');
+  }
+
+  if (!sec.verifyOriginSecret(req, cfg, ctx)) {
+    audit(req, 'deny-origin-secret', `socket=${ctx.socketIp}`);
+    return send(res, 403, { status: 'failed', code: 'origin_secret_invalid', message: '反代回源密钥校验失败' });
+  }
   if (req.method === 'GET' && ctx.needsTrailingSlash) {
     res.writeHead(302, { location: `${prefix}/${url.search}`, 'cache-control': 'no-store' });
     return res.end();
@@ -7696,6 +7791,13 @@ module.exports = {
   appendChunkUpload,
   completeChunkUpload,
   abortChunkUpload,
+  UPLOAD_TICKETS,
+  UPLOAD_TICKET_TTL_MS,
+  UPLOAD_TICKET_MAX_LIFE_MS,
+  issueUploadTicket,
+  verifyUploadTicket,
+  isUploadTicketRoute,
+  handle,
   createThread,
   remoteCreate,
   sendUserMessage,

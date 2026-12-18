@@ -20,6 +20,38 @@
     return /^\/ai\/embed\//i.test(BASE) || Boolean(document.querySelector('meta[name="agy-embed-sso"]'));
   }
 
+  function getEmbedHostId() {
+    const src = String(BASE || (typeof location !== 'undefined' ? location.pathname : '') || '');
+    const m = /^(.*?)\/embed\/hosts\/([^/?#]+)\/antigravity(?:\/|$)/i.exec(src);
+    if (!m) return '';
+    try { return decodeURIComponent(m[2]); } catch { return m[2]; }
+  }
+
+  function getAiHubApiPrefix() {
+    const src = String(BASE || (typeof location !== 'undefined' ? location.pathname : '') || '');
+    const m = /^(.*?)\/embed\/hosts\/([^/?#]+)\/antigravity(?:\/|$)/i.exec(src);
+    if (m) return m[1] || '';
+    return /^\/ai(?:\/|$)/i.test(src) ? '/ai' : '';
+  }
+
+  function getNativeUploadBridge() {
+    try {
+      if (typeof window === 'undefined') return null;
+      const candidates = [window.__aiHubNativeUpload];
+      if (window.top && window.top !== window) candidates.push(window.top.__aiHubNativeUpload);
+      for (const b of candidates) {
+        if (!b || typeof b.startLanUpload !== 'function') continue;
+        try {
+          if (typeof b.isAvailable === 'function' && !b.isAvailable()) continue;
+        } catch {
+          continue;
+        }
+        return b;
+      }
+    } catch {}
+    return null;
+  }
+
   function withBase(path) {
     if (!path) return BASE || '/';
     const p = String(path);
@@ -4622,12 +4654,203 @@
     return headers;
   }
 
+  async function requestLanUploadTicket() {
+    if (!isAiHubEmbed()) return null;
+    const hostId = getEmbedHostId();
+    if (!hostId) return null;
+    const aiHubPrefix = getAiHubApiPrefix();
+    const url = `${aiHubPrefix}/api/hosts/${encodeURIComponent(hostId)}/antigravity/upload-ticket`;
+    const headers = { 'content-type': 'application/json' };
+    try {
+      const jwt = typeof localStorage !== 'undefined' ? localStorage.getItem('ai_hub_jwt') : '';
+      if (jwt) headers.Authorization = `Bearer ${jwt}`;
+    } catch {}
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, 3000) : null;
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: '{}',
+        signal: ac ? ac.signal : undefined,
+      });
+      if (!resp || !resp.ok) return null;
+      const data = await resp.json().catch(() => null);
+      return (data && typeof data === 'object') ? data : null;
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function tryNativeLanUpload(file, opts = {}) {
+    if (!isAiHubEmbed() || !file || !(Number(file.size) > CHUNK_UPLOAD_THRESHOLD_BYTES)) return null;
+    const bridge = getNativeUploadBridge();
+    if (!bridge) return null;
+    const signal = opts && opts.signal ? opts.signal : null;
+    const makeAbortErr = () => {
+      const err = new Error('上传已取消');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal && signal.aborted) throw makeAbortErr();
+
+    const ticketData = await requestLanUploadTicket();
+    if (signal && signal.aborted) throw makeAbortErr();
+    if (!ticketData || !ticketData.supported || !ticketData.ticket
+      || !Array.isArray(ticketData.lanUrls) || !ticketData.lanUrls.length) {
+      return null;
+    }
+
+    const taskId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const fileName = file.name || 'attachment.bin';
+    const fileSize = Number(file.size) || 0;
+    const mimeType = file.type || 'application/octet-stream';
+    const chunkSize = Math.max(256 * 1024, Number(ticketData.chunkSize) || DEFAULT_UPLOAD_CHUNK_BYTES);
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let hasStarted = false;
+      let watchdog = null;
+
+      const cleanup = () => {
+        if (watchdog) {
+          clearTimeout(watchdog);
+          watchdog = null;
+        }
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('message', onMessage);
+        }
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const finishResolve = val => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (val === null && hasStarted && typeof opts.onTransport === 'function') {
+          opts.onTransport('', '');
+        }
+        resolve(val);
+      };
+
+      const finishReject = err => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const armWatchdog = ms => {
+        if (watchdog) clearTimeout(watchdog);
+        watchdog = setTimeout(() => {
+          try {
+            if (typeof bridge.cancelLanUpload === 'function') bridge.cancelLanUpload(taskId);
+          } catch {}
+          finishResolve(null);
+        }, ms);
+      };
+
+      const onAbort = () => {
+        try {
+          if (typeof bridge.cancelLanUpload === 'function') bridge.cancelLanUpload(taskId);
+        } catch {}
+        finishReject(makeAbortErr());
+      };
+
+      const onMessage = ev => {
+        if (!ev || ev.origin !== window.location.origin) return;
+        const d = ev.data;
+        if (!d || d.type !== 'aihub:native-upload' || !d.detail || typeof d.detail !== 'object') return;
+        const detail = d.detail;
+        if (detail.taskId !== taskId) return;
+
+        const evType = String(detail.type || detail.event || '');
+        if (evType === 'probe_failed') {
+          finishResolve(null);
+          return;
+        }
+        if (evType === 'started') {
+          hasStarted = true;
+          armWatchdog(120000);
+          if (typeof opts.onTransport === 'function') opts.onTransport('lan', detail.lanUrl || '');
+          if (typeof opts.onProgress === 'function') opts.onProgress(0, fileSize);
+          return;
+        }
+        if (evType === 'progress') {
+          armWatchdog(hasStarted ? 120000 : 15000);
+          if (typeof opts.onProgress === 'function') {
+            opts.onProgress(Number(detail.sentBytes) || 0, Number(detail.totalBytes) || fileSize);
+          }
+          return;
+        }
+        if (evType === 'heartbeat') {
+          armWatchdog(hasStarted ? 120000 : 15000);
+          return;
+        }
+        if (evType === 'completed') {
+          if (detail.file && detail.file.path) finishResolve(detail.file);
+          else finishResolve(null);
+          return;
+        }
+        if (evType === 'cancelled') {
+          finishReject(makeAbortErr());
+          return;
+        }
+        if (evType === 'error') {
+          if (detail.fallback === true) finishResolve(null);
+          else finishReject(new Error(detail.message || '局域网直传失败'));
+        }
+      };
+
+      window.addEventListener('message', onMessage);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      armWatchdog(15000);
+
+      let rawStart = null;
+      try {
+        rawStart = bridge.startLanUpload(JSON.stringify({
+          taskId,
+          fileName,
+          fileSize,
+          mimeType,
+          lanUrls: ticketData.lanUrls,
+          ticket: ticketData.ticket,
+          chunkSize,
+          probeTimeoutMs: 500,
+        }));
+      } catch {
+        finishResolve(null);
+        return;
+      }
+
+      let startRes = null;
+      if (typeof rawStart === 'string') {
+        try { startRes = JSON.parse(rawStart); } catch { startRes = null; }
+      } else if (rawStart && typeof rawStart === 'object') {
+        startRes = rawStart;
+      }
+      if (!startRes || !startRes.ok) {
+        finishResolve(null);
+      }
+    });
+  }
+
   async function uploadBinaryAttachment(file, opts = {}) {
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
     const signal = opts.signal || undefined;
     const fileName = file.name || 'attachment.bin';
     const fileMime = file.type || 'application/octet-stream';
     const totalSize = Number(file.size) || 0;
+
+    const lanFile = await tryNativeLanUpload(file, opts);
+    if (lanFile && lanFile.path) return lanFile;
 
     // <= 4 MB 直接单次流式上传；> 4 MB 自动按 4 MB 分片流式上传，绕过 ai-hub/Nginx/FRP 单包限制且不占整包内存
     if (totalSize <= CHUNK_UPLOAD_THRESHOLD_BYTES) {
@@ -4757,8 +4980,9 @@
     return items.map((att, idx) => {
       if (att.kind === 'file') {
         const ext = fileExtBadge(att.name);
+        const modeLabel = att.uploadTransport === 'lan' ? '局域网直传' : '上传';
         const sub = att.uploading
-          ? (att.uploadPct != null ? `上传 ${att.uploadPct}% · ${formatAttSize(att.uploadedBytes || 0)} / ${formatAttSize(att.size)}` : '上传中…')
+          ? (att.uploadPct != null ? `${modeLabel} ${att.uploadPct}% · ${formatAttSize(att.uploadedBytes || 0)} / ${formatAttSize(att.size)}` : '上传中…')
           : formatAttSize(att.size);
         return `<div class="composer-att-file${att.uploading ? ' is-uploading' : ''}" data-att-file-idx="${idx}" title="${esc(att.name)}">` +
           `<span class="composer-att-ext">${esc(ext)}</span>` +
@@ -4819,6 +5043,7 @@
           uploading: true,
           uploadPct: (Number(f.size) || 0) > CHUNK_UPLOAD_THRESHOLD_BYTES ? 0 : null,
           uploadedBytes: 0,
+          uploadTransport: '',
           _abortCtrl: abortCtrl,
         };
         targetList.push(entry);
@@ -4826,6 +5051,10 @@
         try {
           const saved = await uploadBinaryAttachment(f, {
             signal: abortCtrl ? abortCtrl.signal : undefined,
+            onTransport: mode => {
+              entry.uploadTransport = mode || '';
+              notify();
+            },
             onProgress: (sent, total) => {
               entry.uploadedBytes = sent;
               entry.uploadPct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 100;
@@ -4838,6 +5067,7 @@
           entry.path = saved.path;
           entry.uploading = false;
           entry.uploadPct = null;
+          entry.uploadTransport = '';
           entry._abortCtrl = null;
         } catch (err) {
           const idx = targetList.indexOf(entry);
