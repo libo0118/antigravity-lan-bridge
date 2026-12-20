@@ -165,9 +165,9 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&':'&amp
 const toast = msg => { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('on'), 2200); };
 
 const S = {
-  models: null, defaultModel: 'gemini-4-carbon', defaultEffort: 'medium',
+  models: null, defaultModel: 'gemini-helium', defaultEffort: 'high',
   projects: [], threads: [], thread: null, threadId: null,
-  prefs: { model: 'gemini-4-carbon', effort: 'medium', permissionMode: 'full-access' },
+  prefs: { model: 'gemini-helium', effort: 'high', permissionMode: 'full-access' },
   ws: null, revision: 0, collapse: new Set(), sending: false, win: 0, filter: '', pickProject: '', showAll: false,
 };
 

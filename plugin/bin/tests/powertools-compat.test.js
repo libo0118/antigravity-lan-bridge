@@ -431,3 +431,50 @@ test('子智能体遥测聚合：主会话返回 subagents[id] 上下文与模�
     fs.rmSync(env.dir, { recursive: true, force: true });
   }
 });
+
+test('Gemini Helium 计价、简称、身份归一化与模型表默认档位', async () => {
+  const pricing = await import('../powertools-builtin/pricing.mjs');
+  const context = await import('../powertools-builtin/context.mjs');
+  const dashboard = await import('../powertools-builtin/dashboard.mjs');
+  const { modelTable, invalidateModelTableCache } = require('../agy-bridge.js');
+
+  const env = makeTempEnv();
+  try {
+    const store = pricing.createPricingStore(env.pluginDataDir);
+    const rates = store.get().rates;
+    const heliumRate = rates.find(r => r.model === 'gemini-helium');
+    assert.ok(heliumRate, 'baseline 应包含 gemini-helium 费率');
+    assert.equal(heliumRate.input, 1.5);
+    assert.equal(heliumRate.cache, 0.075);
+    assert.equal(heliumRate.output, 7.5);
+
+    const req = { model: 'gemini-helium-high', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 1_000_000 };
+    assert.equal(pricing.estimateCost(req, rates), 9);
+    assert.equal(pricing.estimateCost({ ...req, model: 'Gemini Helium (Extra High)' }, rates), 9);
+    assert.equal(pricing.estimateCost({ ...req, model: 'Orchestrator (Neon)', role: 'execution' }, rates), 9);
+
+    assert.equal(context.shortModelName('Gemini Helium (High)'), 'Helium');
+    assert.equal(context.shortModelName('gemini-helium-xhigh'), 'Helium');
+    assert.deepEqual(dashboard.modelIdentity('Gemini Helium (XHigh)'), { id: 'gemini-helium', effort: 'xhigh' });
+    assert.deepEqual(dashboard.modelIdentity('Orchestrator (Gemini Helium)'), { id: 'gemini-pro-orchestrator-helium', effort: '' });
+
+    invalidateModelTableCache();
+    const tbl = await modelTable({
+      _lsRpc: async method => method === 'GetAvailableModels' ? {
+        defaultAgentModelId: 'gemini-helium-high',
+        models: {
+          'gemini-helium-low': { displayName: 'Gemini Helium (Low)', model: 'M901' },
+          'gemini-helium-medium': { displayName: 'Gemini Helium (Medium)', model: 'M902' },
+          'gemini-helium-high': { displayName: 'Gemini Helium (High)', model: 'M903' },
+          'gemini-helium-xhigh': { displayName: 'Gemini Helium (Extra High)', model: 'M904' },
+        },
+      } : {},
+    }, true);
+    const base = tbl.bases.find(b => b.id === 'gemini-helium');
+    assert.ok(base);
+    assert.equal(base.defaultEffort, 'high');
+    invalidateModelTableCache();
+  } finally {
+    fs.rmSync(env.dir, { recursive: true, force: true });
+  }
+});

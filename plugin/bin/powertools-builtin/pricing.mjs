@@ -3,12 +3,13 @@ import { join } from 'node:path';
 import { atomicWriteJson } from './atomic-fs.mjs';
 import { createProxyFetcher } from './proxy.mjs';
 const SOURCE = 'https://aistudio.google.com/docs/pricing';
-const verifiedAt = '2026-11-19';
+const verifiedAt = '2026-12-20';
 // Official Standard API prices, USD per million tokens. Output includes thinking.
 const baseline = [
   { model: 'gemini-4-carbon', input:2, cache:.1, output:10, until:'2026-12-01', next:{input:4,cache:.2,output:20} },
   { model: 'gemini-4-argon', input:2, cache:.1, output:10, until:'2026-12-01', next:{input:4,cache:.2,output:20} },
   { model: 'gemini-4-neon', input:3, cache:.15, output:15 },
+  { model: 'gemini-helium', input:1.5, cache:.075, output:7.5 },
   { model: 'gemini-4-hydrogen', input:1.5, cache:.075, output:7.5 }
 ].map(r=>({...r,source:SOURCE,verifiedAt}));
 const PARTNER_SOURCE='https://cloud.google.com/model-garden/partner-models/pricing';
@@ -17,7 +18,8 @@ export function modelKey(label) { return String(label||'').toLowerCase().replace
 function pricingKey(request) {
   const raw = String(request?.model || '').trim();
   if (/orchestrator/i.test(raw)) {
-    if (request?.role === 'execution' && /^orchestrator\b/i.test(raw)) return 'gemini-4-hydrogen';
+    if (/helium/i.test(raw)) return 'gemini-helium';
+    if (request?.role === 'execution' && /^orchestrator\b/i.test(raw)) return 'gemini-helium';
     const claude = raw.match(/claude[\s-]*(opus|sonnet|haiku)[\s-]*(\d+)[.-](\d+)/i);
     if (claude) return `claude-${claude[1].toLowerCase()}-${claude[2]}-${claude[3]}`;
     const gFlash = raw.match(/gemini[\s-]*(\d+(?:\.\d+)?)[\s-]*flash/i);
@@ -26,7 +28,7 @@ function pricingKey(request) {
     if (/neon/i.test(raw)) return 'gemini-4-neon';
     if (/argon/i.test(raw)) return 'gemini-4-argon';
     if (/carbon/i.test(raw)) return 'gemini-4-carbon';
-    if (request?.role === 'execution') return 'gemini-4-hydrogen';
+    if (request?.role === 'execution') return 'gemini-helium';
     return 'gemini-4-carbon';
   }
   return modelKey(raw);

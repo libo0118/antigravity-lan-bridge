@@ -89,7 +89,8 @@ export function contextSnapshot(generation, fallbackTokens = 0, latestCheckpoint
 export function shortModelName(name) {
   const clean = String(name || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
   if (!clean) return 'Unknown';
-  const g4 = clean.match(/^gemini[\s-]+4[\s-]+([a-z0-9]+)/i);
+  const g4 = clean.match(/^gemini[\s-]+(?:4[\s-]+)?(helium|hydrogen|neon|carbon|argon)\b/i)
+    || clean.match(/^gemini[\s-]+4[\s-]+([a-z0-9]+)/i);
   if (g4) return g4[1].charAt(0).toUpperCase() + g4[1].slice(1).toLowerCase();
   const gVer = clean.match(/^gemini[\s-]+(\d+(?:\.\d+)?)[\s-]+(pro|flash)/i);
   if (gVer) return `${gVer[1]} ${gVer[2].charAt(0).toUpperCase()}${gVer[2].slice(1).toLowerCase()}`;

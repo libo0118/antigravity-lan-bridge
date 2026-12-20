@@ -39,6 +39,8 @@ const VERSION = '0.1.0';
 // 与 `agy models` 实测输出一致；默认选一个可用的 Gemini 4
 // 基础模型 × 思维档位：前端拿 base id + effort，发送时再拼成完整 id（gemini-4-carbon + high → gemini-4-carbon-high）
 const MODEL_BASES = [
+  { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+  { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
   { id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
@@ -65,7 +67,7 @@ const ORCH_BY_FAMILY = {
   'gemini-4-argon': 'gemini-pro-orchestrator-argon',
 };
 const AGY_MODELS = MODEL_BASES.flatMap(m => (m.efforts.length ? m.efforts.map(e => `${m.id}-${e}`) : [m.id]));
-const AGY_DEFAULT_MODEL = 'gemini-4-hydrogen-high';
+const AGY_DEFAULT_MODEL = 'gemini-helium-high';
 
 // Antigravity「本地权限」4 档 → 底层枚举（取自它自己前端的 RC 预设表）
 const PERMISSION_PRESETS = {
@@ -1496,7 +1498,7 @@ function familyOfModel(name) {
   const b = modelBaseOf(name);
   if (!b) return null;
   if (ORCH_FAMILY_OF[b]) return ORCH_FAMILY_OF[b];
-  const m = /^(gemini-4-(?:carbon|neon|argon|hydrogen)|gemini-3\.8-flash)/.exec(b);
+  const m = /^(gemini-helium|gemini-4-(?:carbon|neon|argon|hydrogen)|gemini-3\.8-flash)/.exec(b);
   return m ? m[1] : b;
 }
 
@@ -1763,11 +1765,11 @@ function ensureProject(folder) {
 
 // ───────────── 模型表：以语言服务 GetAvailableModels 为准（39 条，含枚举 id 与显示名） ─────────────
 const MODEL_ORDER = [
-  'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash',
-  'claude-opus-5-5', 'claude-sonnet-5-5', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon', 'gpt-oss-120b',
+  'gemini-4-neon', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash',
+  'claude-opus-5-5', 'claude-sonnet-5-5', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon', 'gpt-oss-120b',
 ];
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-const MODEL_SKIP = /^(chat_|tab_|default|gemini-2\.5-|gemini-3\.1-flash-image|gemini-3\.8-flash-tiered|gemini-4-hydrogen-(sonar|tiered)|gemini-flash-worker)/;
+const MODEL_SKIP = /^(chat_|tab_|default|gemini-2\.5-|gemini-3\.1-flash-image|gemini-3\.8-flash-tiered|gemini-4-hydrogen-(sonar|tiered)|gemini-helium-(sonar|tiered)|gemini-flash-worker)/;
 
 let MODEL_TABLE = { at: 0, models: {}, defaultId: null, bases: [] };
 let MODEL_TABLE_INFLIGHT = null;
@@ -1836,10 +1838,11 @@ function basesFromTable(models, sorts) {
   }
   const bases = [...map.values()].map(b => {
     b.efforts.sort((x, y) => EFFORT_ORDER.indexOf(x) - EFFORT_ORDER.indexOf(y));
-    // 桌面菜单里每行的副标题就是该基础模型的默认档位（本机 2.34.0 实测为「中」）
-    const def = b.efforts.includes('medium') ? 'medium'
-      : b.efforts.includes('high') ? 'high'
-        : (b.efforts[0] || '');
+    // 桌面菜单里每行的副标题就是该基础模型的默认档位（Gemini Helium 官方默认 High，其余默认 Medium）
+    const def = b.id === 'gemini-helium' && b.efforts.includes('high') ? 'high'
+      : b.efforts.includes('medium') ? 'medium'
+        : b.efforts.includes('high') ? 'high'
+          : (b.efforts[0] || '');
     const label = b.tag && !new RegExp(b.tag, 'i').test(b.label) ? `${b.label} · ${b.tag}` : b.label;
     return { ...b, label, defaultEffort: def };
   });
@@ -2950,7 +2953,7 @@ async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
   const mode = opts.permissionMode || prefs.permissionMode || modeOfConf(existingConf) || 'full-access';
   let conf = existingConf;
   if (!conf) conf = await templateConfig(cfg);
-  if (!conf) conf = { plannerConfig: { planModel: PLAN_MODEL_FALLBACK, modelName: 'gemini-4-hydrogen-high' } };
+  if (!conf) conf = { plannerConfig: { planModel: PLAN_MODEL_FALLBACK, modelName: AGY_DEFAULT_MODEL } };
   const pc = conf.plannerConfig || (conf.plannerConfig = {});
   if (want) {
     const { modelName, planModel, executeModel } = await resolveModel(cfg, want);
@@ -4553,6 +4556,7 @@ function agySharedGroupKeyOf(raw, fallbackSlug) {
     s.includes('neon') || s.includes('gemini-4-neon') || s.includes('m534') || s.includes('m537'),
     s.includes('carbon') || s.includes('gemini-4-carbon') || s.includes('m670') || s.includes('m427'),
     s.includes('argon') || s.includes('gemini-4-argon') || s.includes('m668') || s.includes('m681'),
+    s.includes('helium') || s.includes('gemini-helium'),
     s.includes('hydrogen') || s.includes('gemini-4-hydrogen') || s.includes('flash'),
   ].filter(Boolean).length;
   if (geminiFamilies >= 2) return 'shared_gemini_main';
@@ -4561,7 +4565,8 @@ function agySharedGroupKeyOf(raw, fallbackSlug) {
   if (s.includes('argon') || s.includes('gemini-4-argon') || s.includes('m668') || s.includes('m681')
     || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?(?![a-z0-9-])/.test(s)) return 'shared_gemini_argon';
   if (s.includes('3p') || s.includes('claude') || s.includes('opus') || s.includes('sonnet') || s.includes('gpt-oss') || /\bgpt\b/.test(s)) return 'shared_3p_pool';
-  if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen') || s.includes('flash')
+  if (s.includes('helium') || s.includes('gemini-helium')
+    || s.includes('hydrogen') || s.includes('gemini-4-hydrogen') || s.includes('flash')
     || (s.includes('pro') && (s.includes('gemini-3') || s.includes('gemini-4')))) return 'shared_gemini_main';
   const clean = String(fallbackSlug || '').replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
   return clean ? `shared_${clean}` : 'shared_other';

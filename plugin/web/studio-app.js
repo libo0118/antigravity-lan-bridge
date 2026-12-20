@@ -173,7 +173,7 @@
     interactionDrafts: new Map(),
     collapsedInteractions: new Set(),
     dismissedInteractions: new Set(),
-    settings: { model: 'gemini-4-hydrogen', effort: 'high', permissionMode: 'full-access' },
+    settings: { model: 'gemini-helium', effort: 'high', permissionMode: 'full-access' },
     ws: null,
     wsGen: 0,
     wsRetryMs: WS_BASE_DELAY_MS,
