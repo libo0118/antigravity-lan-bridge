@@ -168,3 +168,56 @@ test('resolveFilesBatchV2 + serveFileRef supports standalone thread Downloads fi
     }
   }
 });
+
+test('photoAttachment & resolveFilesBatchV2 mirror verified tmp images into DATA/media while blocking non-images', async () => {
+  resetFilesStoreForTest();
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const tmpPng = path.join(os.tmpdir(), `agy-tmp-img-${process.pid}.png`);
+  const fakePng = path.join(os.tmpdir(), `agy-fake-img-${process.pid}.png`);
+  const tmpTxt = path.join(os.tmpdir(), `agy-tmp-secret-${process.pid}.txt`);
+  fs.writeFileSync(tmpPng, tinyPng);
+  fs.writeFileSync(fakePng, 'this is plain text pretending to be png');
+  fs.writeFileSync(tmpTxt, 'secret text in tmp');
+
+  try {
+    const cfg = { _dataDir: TMP_DATA, security: {} };
+
+    // 1) photoAttachment on real PNG in os.tmpdir() -> mirrors to DATA/media and serves 200 even after /tmp file deleted
+    const att = bridge.photoAttachment(null, 'image/png', 'old_zh_catalog.png', tmpPng, null, 'tid-tmp-img');
+    assert.ok(att && att.fullUrl, 'Expected photoAttachment to produce serveable URL for tmp PNG');
+    const hash1 = att.fullUrl.split('/').pop();
+
+    // 2) resolveFilesBatchV2 on real PNG succeeds with original filename, while fake PNG & txt stay forbidden
+    const batch = await resolveFilesBatchV2(cfg, {
+      threadId: 'tid-tmp-img',
+      paths: [tmpPng, fakePng, tmpTxt],
+    });
+    assert.equal(batch.results[tmpPng]?.ok, true);
+    assert.equal(batch.results[tmpPng]?.file?.name, path.basename(tmpPng));
+    assert.equal(batch.results[tmpPng]?.file?.isImage, true);
+    assert.equal(batch.results[fakePng]?.forbidden, true);
+    assert.equal(batch.results[tmpTxt]?.forbidden, true);
+
+    // 3) Fake PNG in photoAttachment must NOT be mirrored or served
+    const fakeAtt = bridge.photoAttachment(null, 'image/png', 'fake.png', fakePng, null, 'tid-tmp-img');
+    assert.equal(fakeAtt, null);
+
+    // 4) Delete original tmpPng -> serveFileRef still returns 200 from DATA/media mirror!
+    fs.unlinkSync(tmpPng);
+    const getRes = makeMockRes('GET');
+    await new Promise(resolve => {
+      getRes.on('finish', resolve);
+      void serveFileRef(getRes, cfg, 'tid-tmp-img', hash1);
+    });
+    assert.equal(getRes.statusCode, 200);
+    assert.equal(getRes.headers['content-type'], 'image/png');
+    assert.deepEqual(getRes.bodyBuffer(), tinyPng);
+  } finally {
+    try { fs.unlinkSync(tmpPng); } catch {}
+    try { fs.unlinkSync(fakePng); } catch {}
+    try { fs.unlinkSync(tmpTxt); } catch {}
+  }
+});

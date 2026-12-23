@@ -628,6 +628,48 @@ function userCommonDirs(home) {
   return dirs;
 }
 
+function isBlockedSensitivePath(absPath, cfg, extraRoots) {
+  const raw = String(absPath || '').trim();
+  if (!raw || raw.includes('\0')) return true;
+  if (/^\\\\/.test(raw) || /^\/\//.test(raw)) return true;
+
+  const opts = (!Array.isArray(extraRoots) && extraRoots && typeof extraRoots === 'object') ? extraRoots : {};
+  const dataDir = opts.dataDir || (cfg && cfg._dataDir) || process.env.AGY_BRIDGE_DATA || process.env.PLUGIN_DATA || path.join(__dirname, '..', 'data');
+
+  const realTarget = resolveRealPath(raw);
+  const targetNorm = normCmpPath(realTarget);
+  if (!targetNorm || isDriveOrFsRoot(targetNorm)) return true;
+
+  // DATA 目录仅允许 media/ 和 uploads/
+  const dataNorm = normCmpPath(resolveRealPath(dataDir));
+  const mediaNorm = normCmpPath(resolveRealPath(path.join(dataDir, 'media')));
+  const uploadsNorm = normCmpPath(resolveRealPath(path.join(dataDir, 'uploads')));
+  if (isUnderDir(targetNorm, dataNorm)) {
+    return !(isUnderDir(targetNorm, mediaNorm) || isUnderDir(targetNorm, uploadsNorm));
+  }
+
+  const segs = targetNorm.split(/[\\/]+/).filter(Boolean);
+  for (const seg of segs) {
+    if (BLOCKED_SEGMENTS.has(seg.toLowerCase())) return true;
+  }
+  for (const blocked of blockedSystemDirs()) {
+    if (isUnderDir(targetNorm, blocked)) return true;
+  }
+  return false;
+}
+
+function isSafeTempMediaSource(absPath, cfg, extraRoots) {
+  if (isBlockedSensitivePath(absPath, cfg, extraRoots)) return false;
+  const targetNorm = normCmpPath(resolveRealPath(String(absPath || '').trim()));
+  const tmpRoots = [os.tmpdir()];
+  if (!IS_WIN) tmpRoots.push('/tmp', '/var/tmp');
+  const norms = tmpRoots
+    .filter(Boolean)
+    .map(r => normCmpPath(resolveRealPath(r)))
+    .filter(rn => rn && !isDriveOrFsRoot(rn));
+  return norms.some(rootNorm => isUnderDir(targetNorm, rootNorm));
+}
+
 function isSafeServePath(absPath, cfg, extraRoots) {
   const raw = String(absPath || '').trim();
   if (!raw || raw.includes('\0')) return false;
@@ -749,5 +791,7 @@ module.exports = {
   verifyOriginSecret,
   resolveRealPath,
   isSafeServePath,
+  isBlockedSensitivePath,
+  isSafeTempMediaSource,
   createRateLimiter,
 };

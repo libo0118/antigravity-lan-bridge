@@ -3118,7 +3118,7 @@ function uriToPath(uri) {
 
 // 反重力把图片放在 inlineData(base64) / uri(本地文件) 里；Codey 前端只认 attachments[].url，
 // 所以统一转成 data: URL（限制 3MB，避免一条消息把 5MB 的会话状态撑爆）。
-function detectImageMime(bufOrB64, fallback) {
+function sniffImageMagicMime(bufOrB64) {
   let buf = null;
   if (Buffer.isBuffer(bufOrB64)) {
     buf = bufOrB64;
@@ -3132,7 +3132,11 @@ function detectImageMime(bufOrB64, fallback) {
     if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
       && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return 'image/webp';
   }
-  return fallback || 'image/png';
+  return '';
+}
+
+function detectImageMime(bufOrB64, fallback) {
+  return sniffImageMagicMime(bufOrB64) || fallback || 'image/png';
 }
 
 function readFileHead(abs, n = 16) {
@@ -3152,6 +3156,48 @@ function mediaDir() {
   try { fs.mkdirSync(d, { recursive: true }); } catch { /* ignore */ }
   return d;
 }
+const MEDIA_MIRROR_MAX_BYTES = 32 * 1024 * 1024;
+const MEDIA_MIRROR_CACHE = new Map();
+
+function storeMediaFile(diskPath, realMime) {
+  const st = fs.statSync(diskPath);
+  if (!st.isFile() || st.size <= 0 || st.size > MEDIA_MIRROR_MAX_BYTES) return null;
+  const cacheKey = `${diskPath}|${st.mtimeMs}|${st.size}|${realMime}`;
+  const cached = MEDIA_MIRROR_CACHE.get(cacheKey);
+  if (cached && fs.existsSync(cached.abs)) return cached;
+  const buf = fs.readFileSync(diskPath);
+  const magic = sniffImageMagicMime(buf);
+  if (!magic) return null;
+  const ext = /jpeg/i.test(magic) ? '.jpg' : /png/i.test(magic) ? '.png'
+    : /webp/i.test(magic) ? '.webp' : /gif/i.test(magic) ? '.gif' : '.bin';
+  const h = crypto.createHash('sha256').update(buf).digest('hex');
+  const abs = path.join(mediaDir(), `${h}${ext}`);
+  if (!fs.existsSync(abs)) {
+    const tmp = `${abs}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, buf);
+    try { fs.renameSync(tmp, abs); } catch { try { fs.unlinkSync(tmp); } catch {} }
+  }
+  const entry = { abs, mime: magic };
+  if (MEDIA_MIRROR_CACHE.size >= 256) {
+    const firstKey = MEDIA_MIRROR_CACHE.keys().next().value;
+    if (firstKey !== undefined) MEDIA_MIRROR_CACHE.delete(firstKey);
+  }
+  MEDIA_MIRROR_CACHE.set(cacheKey, entry);
+  return entry;
+}
+
+function mirrorTempImageIfAllowed(absPath, cfg) {
+  try {
+    if (!sec.isSafeTempMediaSource(absPath, cfg, { dataDir: DATA })) return null;
+    const head = readFileHead(absPath, 16);
+    const magic = sniffImageMagicMime(head);
+    if (!magic) return null;
+    return storeMediaFile(absPath, magic);
+  } catch {
+    return null;
+  }
+}
+
 function storeMedia(b64, mime) {
   const realMime = detectImageMime(b64, mime);
   const ext = /jpeg/i.test(realMime) ? '.jpg' : /png/i.test(realMime) ? '.png'
@@ -3198,11 +3244,33 @@ function photoAttachment(inlineData, mime, name, uri, thumb, threadId) {
     if (!fullUrl && size <= 220 * 1024) fullUrl = `data:${fullMime};base64,${fullB64}`;
   } else if (diskPath) {
     const head = readFileHead(diskPath, 16);
-    fullMime = detectImageMime(head, FILE_MIME[path.extname(diskPath).toLowerCase()] || mime || 'image/png');
+    const magicMime = sniffImageMagicMime(head);
+    fullMime = magicMime || FILE_MIME[path.extname(diskPath).toLowerCase()] || mime || 'image/png';
     size = diskSize;
     if (threadId) {
-      const h = rememberFile(diskPath);
-      fullUrl = `/api/sessions/${threadId}/files/${h}`;
+      let servePath = diskPath;
+      try {
+        const cfgNow = loadConfig();
+        if (!sec.isSafeServePath(diskPath, cfgNow, collectFileRoots())) {
+          if (magicMime && !sec.isBlockedSensitivePath(diskPath, cfgNow, { dataDir: DATA })) {
+            const mirrored = storeMediaFile(diskPath, magicMime);
+            if (mirrored) {
+              servePath = mirrored.abs;
+              fullMime = mirrored.mime;
+            } else {
+              servePath = '';
+            }
+          } else {
+            servePath = '';
+          }
+        }
+      } catch {
+        servePath = '';
+      }
+      if (servePath) {
+        const h = rememberFile(servePath);
+        fullUrl = `/api/sessions/${threadId}/files/${h}`;
+      }
     } else if (diskSize > 0 && diskSize <= 220 * 1024) {
       try { fullUrl = `data:${fullMime};base64,${fs.readFileSync(diskPath).toString('base64')}`; } catch {}
     }
@@ -4326,12 +4394,19 @@ async function resolveFilesBatchV2(cfg, body) {
       results[key] = { ok: false, missing: true, unavailableReason: '文件不存在或已随临时工作树清理' };
       continue;
     }
+    const origName = path.basename(abs);
     if (!sec.isSafeServePath(abs, cfg, safeRoots)) {
-      results[key] = { ok: false, forbidden: true, unavailableReason: '路径不在允许访问的工作区范围内' };
-      continue;
+      const mirrored = mirrorTempImageIfAllowed(abs, cfg);
+      if (mirrored) {
+        abs = mirrored.abs;
+      } else {
+        results[key] = { ok: false, forbidden: true, unavailableReason: '路径不在允许访问的工作区范围内' };
+        continue;
+      }
     }
     const h = rememberFile(abs);
     const meta = fileMeta(abs);
+    meta.name = origName || meta.name;
     const isImage = /^image\//i.test(meta.mime);
     const isHtml = /^\.(?:html?|xhtml)$/i.test(path.extname(abs));
     const tidSeg = threadId || '_';
@@ -6416,19 +6491,26 @@ async function resolveFileReference(cfg, body) {
       },
     };
   }
+  const origName = path.basename(abs);
   if (!sec.isSafeServePath(abs, cfg, collectFileRoots(cwd))) {
-    return {
-      status: 'ok',
-      file: {
-        name: String(body.reference || '').split(/[\\/]/).pop() || '会话文件',
-        size: 0,
-        mime: 'application/octet-stream',
-        unavailableReason: '路径不在允许访问的工作区范围内',
-      },
-    };
+    const mirrored = mirrorTempImageIfAllowed(abs, cfg);
+    if (mirrored) {
+      abs = mirrored.abs;
+    } else {
+      return {
+        status: 'ok',
+        file: {
+          name: String(body.reference || '').split(/[\\/]/).pop() || '会话文件',
+          size: 0,
+          mime: 'application/octet-stream',
+          unavailableReason: '路径不在允许访问的工作区范围内',
+        },
+      };
+    }
   }
   const h = rememberFile(abs);
   const file = fileMeta(abs);
+  file.name = origName || file.name;
   // 和大文件也不再说「请在电脑端查看」：手机端点开就是流式下载（支持 Range、断点续传），
   // 与反重力桌面里那个可点文件一视同仁。只有真的读不了时才给 unavailableReason。
   if (!file.size && file.size !== 0) file.unavailableReason = '文件信息不可读';
