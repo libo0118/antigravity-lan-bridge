@@ -94,37 +94,55 @@ test('studio-app.js 与 agy-bridge.js 新建对话上传链路接线完整', () 
   // 主输入框在 !S.threadId 新建首条消息时直接附带 images/files/textBlocks 调用 /remote/create
   assert.match(appSrc, /if \(!S\.threadId\)[\s\S]{0,600}if \(images\.length\) createBody\.images = images;[\s\S]{0,200}if \(uploadedFiles\.length\) createBody\.files = uploadedFiles;[\s\S]{0,200}apiFetch\(withBase\('\/remote\/create'\), createBody\)/);
 
-  // 新建会话弹窗接入斜杠命令补全浮层、快捷按钮与预加载
+  // 新建会话弹窗接入斜杠命令补全浮层、快捷按钮与按所选项目动态加载
   assert.match(appSrc, /id="nc-btn-slash"/);
   assert.match(appSrc, /ncSlashMenu\.id = 'nc-slash-menu'/);
-  assert.match(appSrc, /openNewChatModal[\s\S]{0,400}loadSlashCommands\(\{ silent: true, threadId: S\.threadId \}\)/);
+  assert.match(appSrc, /const getNcSlashScope = \(\) =>/);
+  assert.match(appSrc, /loadSlashCommands\(\{ silent: true, \.\.\.getNcSlashScope\(\) \}\)/);
   assert.match(appSrc, /promptEl\.addEventListener\('input', \(\) => updateNcSlashMenu\(\)\)/);
   assert.match(appSrc, /S\.modalSlashRefresh = \(\) =>/);
   assert.match(appSrc, /S\.modalSlashCloseIfOpen/);
 });
 
-test('createThread 首条消息携带斜杠命令时按结构化 slashCommand 发送', async () => {
+test('createThread 与 getSlashCommands 按工作区 workspaceUris 拉取并发送项目级斜杠命令（如 /dag）', async () => {
   const calls = [];
-  const planInfo = { name: 'plan', description: '规划模式', type: 'SLASH_COMMAND_TYPE_SYSTEM' };
+  const dagInfo = { name: 'dag', description: '项目专属 DAG 拆单模式', type: 'SLASH_COMMAND_TYPE_SKILL' };
+  const expectedUri = 'file:///home/libo/work/demo-agv';
   const cfg = {
     languageServer: { httpsPort: 1, csrfToken: 'test' },
     _lsRpc: async (method, body) => {
       calls.push({ method, body });
       if (method === 'GetAvailableModels') return { models: {} };
-      if (method === 'GetSlashCommands') return { commands: [planInfo] };
+      if (method === 'GetSlashCommands') {
+        const hasWs = Array.isArray(body && body.workspaceUris) && body.workspaceUris.includes(expectedUri);
+        return { commands: hasWs ? [dagInfo] : [] };
+      }
       if (method === 'ListMcpPrompts') return { prompts: [] };
       return {};
     },
   };
 
+  // 1) 按 cwd 拉取项目级斜杠命令时，必须传 workspaceUris 才能命中 /dag
+  agyBridge.invalidateSlashCmdCache();
+  const listNoWs = await agyBridge.getSlashCommands(cfg, { force: true });
+  assert.equal(listNoWs.some(c => c.name === 'dag'), false);
+  const listWithCwd = await agyBridge.getSlashCommands(cfg, { cwd: '/home/libo/work/demo-agv', force: true });
+  assert.equal(listWithCwd.some(c => c.name === 'dag'), true);
+
+  // 2) createThread 携带 cwd + /dag 时，sendUserMessage 解析斜杠命令自动透传 workspaceUris 并发送结构化 slashCommand
+  calls.length = 0;
+  agyBridge.invalidateSlashCmdCache();
   const r = await createThread(cfg, {
     model: 'gemini-helium-high',
-    text: '/plan 梳理架构',
-    slashCommand: { name: 'plan', type: 'system' },
+    path: '/home/libo/work/demo-agv',
+    text: '/dag 拆单执行',
+    slashCommand: { name: 'dag', type: 'skill' },
   });
   assert.ok(r.id);
+  const slashCall = calls.find(c => c.method === 'GetSlashCommands');
+  assert.ok(slashCall && Array.isArray(slashCall.body.workspaceUris) && slashCall.body.workspaceUris.includes(expectedUri));
   const sendCall = calls.find(c => c.method === 'SendUserCascadeMessage');
-  assert.ok(sendCall, '新建会话首条斜杠命令应触发 SendUserCascadeMessage');
-  assert.deepEqual(sendCall.body.items[0], { item: { slashCommand: { info: planInfo } } });
-  assert.deepEqual(sendCall.body.items[1], { text: ' 梳理架构' });
+  assert.ok(sendCall, '新建会话首条项目斜杠命令应触发 SendUserCascadeMessage');
+  assert.deepEqual(sendCall.body.items[0], { item: { slashCommand: { info: dagInfo } } });
+  assert.deepEqual(sendCall.body.items[1], { text: ' 拆单执行' });
 });

@@ -2243,15 +2243,58 @@ async function buildSlashCascadeConfig(cfg, threadId) {
   return conf;
 }
 
-async function fetchSlashCommandsRaw(cfg, threadId) {
+async function resolveSlashWorkspaceUris(cfg, opts = {}) {
+  const out = [];
+  const addUri = u => {
+    const s = String(u || '').trim();
+    if (!s) return;
+    const normalized = /^file:\/\//i.test(s) ? s : uriOf(s);
+    if (normalized && !out.includes(normalized)) out.push(normalized);
+  };
+  if (Array.isArray(opts.workspaceUris)) {
+    for (const u of opts.workspaceUris) addUri(u);
+  }
+  const rawPath = String(opts.cwd || opts.path || '').trim();
+  if (rawPath) addUri(rawPath);
+  const pid = String(opts.projectId || '').trim();
+  if (!out.length && pid && pid !== 'outside-of-project') {
+    const pf = projectFolder(pid);
+    if (pf) addUri(pf);
+  }
+  const tid = String(opts.threadId || '').trim();
+  if (!out.length && tid) {
+    const trajRes = await cachedAllTrajectories(cfg).catch(() => null);
+    const s = trajRes && trajRes.trajectorySummaries && trajRes.trajectorySummaries[tid];
+    if (s) {
+      if (Array.isArray(s.workspaces)) {
+        for (const w of s.workspaces) {
+          if (w && w.workspaceFolderAbsoluteUri) addUri(w.workspaceFolderAbsoluteUri);
+          else if (w && w.gitRootAbsoluteUri) addUri(w.gitRootAbsoluteUri);
+        }
+      }
+      const md = s.trajectoryMetadata || {};
+      if (!out.length && md.projectId && md.projectId !== 'outside-of-project') {
+        const pf = projectFolder(md.projectId);
+        if (pf) addUri(pf);
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchSlashCommandsRaw(cfg, threadId, workspaceUris = []) {
   const cascadeConfig = await buildSlashCascadeConfig(cfg, threadId);
+  const wsList = Array.isArray(workspaceUris) ? workspaceUris.filter(Boolean) : [];
   const fetchSlash = async () => {
-    const body = threadId ? { cascadeId: threadId, cascadeConfig } : { cascadeConfig };
+    const body = { cascadeConfig };
+    if (threadId) body.cascadeId = threadId;
+    if (wsList.length) body.workspaceUris = wsList;
     try {
       return await lsRpc(cfg, 'GetSlashCommands', body);
     } catch (e) {
       if (threadId) {
-        return lsRpc(cfg, 'GetSlashCommands', { cascadeConfig });
+        const fallbackBody = wsList.length ? { cascadeConfig, workspaceUris: wsList } : { cascadeConfig };
+        return lsRpc(cfg, 'GetSlashCommands', fallbackBody);
       }
       throw e;
     }
@@ -2272,7 +2315,8 @@ async function fetchSlashCommandsRaw(cfg, threadId) {
 async function getSlashCommandEntries(cfg, opts = {}) {
   const threadId = String((opts && opts.threadId) || '').trim();
   const force = Boolean(opts && (opts.force || opts.refresh));
-  const key = threadId || '_default';
+  const workspaceUris = await resolveSlashWorkspaceUris(cfg, opts);
+  const key = `${threadId || '_default'}|${workspaceUris.join(',')}`;
   const now = Date.now();
   let slot = SLASH_CMD_CACHE.get(key);
   if (!force && slot && slot.fullList && now - slot.at < SLASH_CMD_TTL_MS) {
@@ -2286,7 +2330,7 @@ async function getSlashCommandEntries(cfg, opts = {}) {
     slot = { at: 0, promise: null, fullList: null, publicList: null };
     SLASH_CMD_CACHE.set(key, slot);
   }
-  const p = fetchSlashCommandsRaw(cfg, threadId)
+  const p = fetchSlashCommandsRaw(cfg, threadId, workspaceUris)
     .then(res => {
       if (!res.slashOk) {
         log(`GetSlashCommands 失败：${res.slashErr ? res.slashErr.message : 'unknown'}`);
@@ -2353,14 +2397,19 @@ function synthMcpEntry(explicit) {
   };
 }
 
-async function resolveSlashCommandForSend(cfg, cascadeId, clean, explicitSlashCmd) {
+async function resolveSlashCommandForSend(cfg, cascadeId, clean, explicitSlashCmd, slashOpts = {}) {
   const text = String(clean || '');
   const hasSlashPrefix = text.startsWith('/');
   const explicitName = explicitSlashCmd && typeof explicitSlashCmd === 'object'
     ? String(explicitSlashCmd.name || '').trim().replace(/^\/+/, '') : '';
   if (!hasSlashPrefix && !explicitName) return null;
 
-  const slot = await getSlashCommandEntries(cfg, { threadId: cascadeId }).catch(() => null);
+  const slot = await getSlashCommandEntries(cfg, {
+    threadId: cascadeId,
+    workspaceUris: slashOpts && slashOpts.workspaceUris,
+    projectId: slashOpts && slashOpts.projectId,
+    cwd: slashOpts && slashOpts.cwd,
+  }).catch(() => null);
   const fullList = (slot && Array.isArray(slot.fullList)) ? slot.fullList : [];
   const byLen = fullList.slice().sort((a, b) => b.publicItem.name.length - a.publicItem.name.length);
 
@@ -2388,8 +2437,8 @@ async function resolveSlashCommandForSend(cfg, cascadeId, clean, explicitSlashCm
   return hit ? { entry: hit, restText: text.trim() } : null;
 }
 
-async function buildSlashItemsForSend(cfg, cascadeId, clean, msgText, explicitSlashCmd) {
-  const matched = await resolveSlashCommandForSend(cfg, cascadeId, clean, explicitSlashCmd);
+async function buildSlashItemsForSend(cfg, cascadeId, clean, msgText, explicitSlashCmd, slashOpts = {}) {
+  const matched = await resolveSlashCommandForSend(cfg, cascadeId, clean, explicitSlashCmd, slashOpts);
   if (!matched) return { items: [{ text: msgText }], isStructured: false, matchedName: null };
   const { entry, restText } = matched;
   if (entry.info && entry.publicItem.type !== 'mcp') {
@@ -2979,7 +3028,11 @@ async function sendUserMessage(cfg, cascadeId, text, opts = {}) {
     : '';
   const finalText = baseText + fileSuffix;
   const slashBuilt = (clean || (opts.slashCommand && typeof opts.slashCommand === 'object'))
-    ? await buildSlashItemsForSend(cfg, cascadeId, clean, finalText, opts.slashCommand)
+    ? await buildSlashItemsForSend(cfg, cascadeId, clean, finalText, opts.slashCommand, {
+      workspaceUris: opts.workspaceUris,
+      projectId: opts.projectId,
+      cwd: opts.cwd,
+    })
     : { items: finalText ? [{ text: finalText }] : [], isStructured: false, matchedName: null };
   const built = buildSendUserItems({ finalText, textBlocks, slashBuilt });
   const plainFallbackText = buildTextBlocksPlainFallback(textBlocks, finalText);
@@ -3068,6 +3121,9 @@ async function createThread(cfg, opts = {}) {
       files: hasFiles ? opts.files : undefined,
       textBlocks: hasTextBlocks ? opts.textBlocks : undefined,
       slashCommand: opts.slashCommand || null,
+      workspaceUris: uri ? [uri] : undefined,
+      projectId,
+      cwd: folder || undefined,
     });
   }
   return { id: cascadeId, model: modelName, planModel: body.requestedModel, permissionMode: mode || null, projectId, cwd: folder || null };
@@ -5186,9 +5242,11 @@ async function handleV2Route(req, res, cfg, route, url, s) {
   }
   if (req.method === 'GET' && route === '/api/v2/slash-commands') {
     const threadId = String(url.searchParams.get('threadId') || '').trim();
+    const projectId = String(url.searchParams.get('projectId') || '').trim();
+    const cwd = String(url.searchParams.get('cwd') || url.searchParams.get('path') || '').trim();
     const rf = url.searchParams.get('refresh');
     const force = rf === '1' || rf === 'true';
-    const commands = await getSlashCommands(cfg, { threadId, force });
+    const commands = await getSlashCommands(cfg, { threadId, projectId, cwd, force });
     return send(res, 200, { status: 'ok', commands }, {}, { etag: true });
   }
   const mSide = /^\/api\/v2\/side-question\/([^/]+)$/.exec(route);

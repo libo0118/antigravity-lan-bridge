@@ -244,9 +244,10 @@
     toastTimer: null,
     slashCommands: [],
     slashCommandsLoadedAt: 0,
-    slashCommandsThreadId: null,
+    slashCommandsScopeKey: '',
+    slashCommandsWantedScope: '',
     slashCommandsLoading: null,
-    slashCommandsLoadingTid: null,
+    slashCommandsLoadingScope: '',
     slashMenu: {
       open: false,
       query: '',
@@ -5259,33 +5260,57 @@
     return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
   }
 
+  function normalizeSlashScope(opts = {}) {
+    const explicitScope = opts.projectId !== undefined || opts.cwd !== undefined || opts.threadId !== undefined;
+    const tid = opts.threadId !== undefined ? String(opts.threadId || '').trim() : (S.threadId || '');
+    const pid = opts.projectId !== undefined
+      ? String(opts.projectId || '').trim()
+      : ((!explicitScope || tid) && S.thread && S.thread.projectId && S.thread.projectId !== 'outside-of-project' ? String(S.thread.projectId).trim() : '');
+    const cwd = opts.cwd !== undefined
+      ? String(opts.cwd || '').trim()
+      : ((!explicitScope || tid) && S.thread && S.thread.cwd ? String(S.thread.cwd).trim() : '');
+    const cleanPid = pid === 'outside-of-project' ? '' : pid;
+    return {
+      threadId: tid,
+      projectId: cleanPid,
+      cwd,
+      key: `${tid}|${cleanPid}|${cwd}`,
+    };
+  }
+
   function resetSlashCommandsState() {
     S.slashCommands = [];
     S.slashCommandsLoadedAt = 0;
-    S.slashCommandsThreadId = null;
+    S.slashCommandsScopeKey = '';
+    S.slashCommandsWantedScope = '';
     S.slashCommandsLoading = null;
-    S.slashCommandsLoadingTid = null;
+    S.slashCommandsLoadingScope = '';
     closeSlashMenu();
   }
 
   async function loadSlashCommands(opts = {}) {
     if (!S.authed || isReadonly()) return S.slashCommands;
-    const tid = opts.threadId !== undefined ? (opts.threadId || '') : (S.threadId || '');
+    const scope = normalizeSlashScope(opts);
+    S.slashCommandsWantedScope = scope.key;
     const fresh = S.slashCommandsLoadedAt > 0
       && (Date.now() - S.slashCommandsLoadedAt) < SLASH_CMD_TTL_MS
-      && (tid === (S.slashCommandsThreadId || '') || (!tid && S.slashCommands.length > 0));
+      && scope.key === S.slashCommandsScopeKey;
     if (!opts.force && fresh) return S.slashCommands;
-    if (S.slashCommandsLoading && !opts.force && S.slashCommandsLoadingTid === tid) {
+    if (S.slashCommandsLoading && !opts.force && S.slashCommandsLoadingScope === scope.key) {
       return S.slashCommandsLoading;
     }
     const qs = new URLSearchParams();
-    if (tid) qs.set('threadId', tid);
+    if (scope.threadId) qs.set('threadId', scope.threadId);
+    if (scope.projectId) qs.set('projectId', scope.projectId);
+    if (scope.cwd) qs.set('cwd', scope.cwd);
     if (opts.force) qs.set('refresh', '1');
     const url = withBase(`/api/v2/slash-commands${qs.toString() ? `?${qs.toString()}` : ''}`);
     const p = (async () => {
       try {
         const res = await apiFetch(url);
-        if (!S.authed) return S.slashCommands;
+        if (!S.authed || (S.slashCommandsWantedScope && S.slashCommandsWantedScope !== scope.key)) {
+          return S.slashCommands;
+        }
         const raw = Array.isArray(res && res.commands) ? res.commands : [];
         S.slashCommands = raw.map(c => ({
           name: String((c && c.name) || '').trim().replace(/^\/+/, ''),
@@ -5300,7 +5325,7 @@
           arguments: Array.isArray(c && c.arguments) ? c.arguments : [],
         })).filter(c => c.name);
         S.slashCommandsLoadedAt = Date.now();
-        S.slashCommandsThreadId = tid || null;
+        S.slashCommandsScopeKey = scope.key;
         const inp = $('composer-input');
         if (S.slashMenu.open || (inp && document.activeElement === inp && detectSlashToken(inp))) {
           updateSlashMenuFromInput({ keepActive: true });
@@ -5312,11 +5337,11 @@
       return S.slashCommands;
     })();
     S.slashCommandsLoading = p;
-    S.slashCommandsLoadingTid = tid;
+    S.slashCommandsLoadingScope = scope.key;
     p.finally(() => {
       if (S.slashCommandsLoading === p) {
         S.slashCommandsLoading = null;
-        S.slashCommandsLoadingTid = null;
+        S.slashCommandsLoadingScope = '';
       }
     });
     return p;
@@ -5495,8 +5520,9 @@
       if (S.slashMenu.open) closeSlashMenu();
       return;
     }
-    if (!S.slashCommandsLoadedAt || (Date.now() - S.slashCommandsLoadedAt) >= SLASH_CMD_TTL_MS) {
-      loadSlashCommands({ silent: true, threadId: S.threadId });
+    const mainScope = normalizeSlashScope({ threadId: S.threadId });
+    if (!S.slashCommandsLoadedAt || S.slashCommandsScopeKey !== mainScope.key || (Date.now() - S.slashCommandsLoadedAt) >= SLASH_CMD_TTL_MS) {
+      loadSlashCommands({ silent: true, ...mainScope });
     }
     const prevName = (opts.keepActive && S.slashMenu.items[S.slashMenu.activeIndex])
       ? S.slashMenu.items[S.slashMenu.activeIndex].name
@@ -8797,7 +8823,6 @@
   async function openNewChatModal(presetProjectId = '') {
     if (isReadonly()) return;
     if (!getModelList().length) await loadModelsAndDefaults();
-    loadSlashCommands({ silent: true, threadId: S.threadId });
     const list = getModelList();
     let pickProject = presetProjectId === '__standalone__' ? '' : (presetProjectId || '');
     if (!pickProject && presetProjectId !== '__standalone__' && S.thread && S.thread.projectId && S.thread.projectId !== 'outside-of-project') {
@@ -8963,10 +8988,34 @@
       });
     }
 
+    const getNcSlashScope = () => {
+      const pv = projSel ? projSel.value : pickProject;
+      if (pv === '__custom__') {
+        return { threadId: '', projectId: '', cwd: customCwd ? customCwd.value.trim() : '' };
+      }
+      if (pv) return { threadId: '', projectId: pv, cwd: '' };
+      return { threadId: '', projectId: '', cwd: '' };
+    };
+    let customCwdSlashTimer = null;
+    loadSlashCommands({ silent: true, ...getNcSlashScope() });
+
     projSel.onchange = () => {
       customCwd.style.display = projSel.value === '__custom__' ? '' : 'none';
       if (projSel.value === '__custom__') customCwd.focus();
+      loadSlashCommands({ silent: true, ...getNcSlashScope() });
     };
+    customCwd.addEventListener('input', () => {
+      if (projSel.value !== '__custom__') return;
+      clearTimeout(customCwdSlashTimer);
+      customCwdSlashTimer = setTimeout(() => {
+        loadSlashCommands({ silent: true, ...getNcSlashScope() });
+      }, 320);
+    });
+    customCwd.addEventListener('change', () => {
+      if (projSel.value !== '__custom__') return;
+      clearTimeout(customCwdSlashTimer);
+      loadSlashCommands({ silent: true, ...getNcSlashScope() });
+    });
     modelSel.onchange = () => {
       pickModel = modelSel.value;
       const meta = findModelMeta(pickModel);
@@ -9017,8 +9066,9 @@
         const msg = promptEl.value.trim();
         if (msg) {
           payload.text = msg;
-          if (msg.startsWith('/') && !S.slashCommands.length) {
-            await loadSlashCommands({ silent: true, threadId: S.threadId });
+          const ncScope = normalizeSlashScope(getNcSlashScope());
+          if (msg.startsWith('/') && (!S.slashCommands.length || S.slashCommandsScopeKey !== ncScope.key)) {
+            await loadSlashCommands({ silent: true, ...ncScope });
           }
           const sc = matchLeadingSlashCommand(msg);
           if (sc) payload.slashCommand = sc;
@@ -9186,8 +9236,9 @@
         if (ncSlash.open) closeNcSlashMenu();
         return;
       }
-      if (!S.slashCommandsLoadedAt || (Date.now() - S.slashCommandsLoadedAt) >= SLASH_CMD_TTL_MS) {
-        loadSlashCommands({ silent: true, threadId: S.threadId });
+      const ncScope = normalizeSlashScope(getNcSlashScope());
+      if (!S.slashCommandsLoadedAt || S.slashCommandsScopeKey !== ncScope.key || (Date.now() - S.slashCommandsLoadedAt) >= SLASH_CMD_TTL_MS) {
+        loadSlashCommands({ silent: true, ...ncScope });
       }
       const prevName = (opts.keepActive && ncSlash.items[ncSlash.activeIndex])
         ? ncSlash.items[ncSlash.activeIndex].name
@@ -9371,6 +9422,7 @@
     };
     wrap.setAttribute('data-modal-cleanup', '1');
     wrap._cleanupModal = () => {
+      clearTimeout(customCwdSlashTimer);
       window.removeEventListener('resize', onNcReposition);
       if (window.visualViewport) {
         window.visualViewport.removeEventListener('resize', onNcReposition);
@@ -9378,6 +9430,12 @@
       }
       S.modalSlashRefresh = null;
       S.modalSlashCloseIfOpen = null;
+      if (S.threadId) {
+        const curScope = normalizeSlashScope({ threadId: S.threadId });
+        if (S.slashCommandsScopeKey !== curScope.key) {
+          loadSlashCommands({ silent: true, ...curScope });
+        }
+      }
     };
 
     setTimeout(() => { try { promptEl.focus(); } catch {} }, 40);
