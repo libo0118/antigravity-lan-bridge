@@ -256,6 +256,8 @@
       activeIndex: 0,
       listSig: '',
     },
+    modalSlashRefresh: null,
+    modalSlashCloseIfOpen: null,
     bgTasksExpanded: false,
     bgTaskTickTimer: null,
     bgTaskExpiryRefreshAt: 0,
@@ -5303,6 +5305,9 @@
         if (S.slashMenu.open || (inp && document.activeElement === inp && detectSlashToken(inp))) {
           updateSlashMenuFromInput({ keepActive: true });
         }
+        if (typeof S.modalSlashRefresh === 'function') {
+          try { S.modalSlashRefresh(); } catch {}
+        }
       } catch {}
       return S.slashCommands;
     })();
@@ -5638,6 +5643,9 @@
     const sendText = textBlocks.length > 0
       ? trimmed
       : (trimmed || (uploadedFiles.length ? '请查看附带的文件' : '请查看附带图片'));
+    if (sendText && sendText.startsWith('/') && !S.slashCommands.length) {
+      await loadSlashCommands({ silent: true, threadId: S.threadId });
+    }
     const slashCommand = sendText ? matchLeadingSlashCommand(sendText) : null;
     S.sending = true;
     syncComposerState();
@@ -5749,9 +5757,11 @@
       '.nc-attachments{margin-bottom:2px;}',
       '.nc-att-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}',
       '.nc-att-btn{font-size:12.6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--fg-secondary);display:inline-flex;align-items:center;gap:6px;cursor:pointer;}',
-      '.nc-att-btn:hover{border-color:var(--accent-border);color:var(--accent);background:var(--accent-soft);}',
+      '.nc-att-btn:hover,.nc-att-btn.is-active{border-color:var(--accent-border);color:var(--accent);background:var(--accent-soft);}',
+      '.nc-att-btn.is-active{border-color:var(--accent);}',
       '.nc-att-btn svg{width:15px;height:15px;}',
       '.nc-att-hint{font-size:11.6px;color:var(--fg-muted);}',
+      '.nc-slash-menu{position:absolute;z-index:130;}',
       '.md-inline-img-btn{display:inline-flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:100%;}',
       '.md-inline-img-cap{font-size:11.5px;color:var(--fg-muted);}',
       '@media (max-width:860px){.studio-select,.studio-input,.studio-textarea{font-size:16px;}}',
@@ -5768,6 +5778,12 @@
           m._cleanupHtmlPreview = null;
         }
       });
+      root.querySelectorAll('[data-modal-cleanup]').forEach(el => {
+        if (typeof el._cleanupModal === 'function') {
+          try { el._cleanupModal(); } catch {}
+          el._cleanupModal = null;
+        }
+      });
       root.querySelectorAll('video, audio').forEach(m => {
         try { m.pause(); m.removeAttribute('src'); m.load(); } catch {}
       });
@@ -5776,6 +5792,8 @@
       root.innerHTML = '';
     }
     S.modalCloseFn = null;
+    S.modalSlashRefresh = null;
+    S.modalSlashCloseIfOpen = null;
   }
 
   function openModal(content, opts = {}) {
@@ -8779,6 +8797,7 @@
   async function openNewChatModal(presetProjectId = '') {
     if (isReadonly()) return;
     if (!getModelList().length) await loadModelsAndDefaults();
+    loadSlashCommands({ silent: true, threadId: S.threadId });
     const list = getModelList();
     let pickProject = presetProjectId === '__standalone__' ? '' : (presetProjectId || '');
     if (!pickProject && presetProjectId !== '__standalone__' && S.thread && S.thread.projectId && S.thread.projectId !== 'outside-of-project') {
@@ -8830,11 +8849,14 @@
       ).join('')}</div></div>` +
       `<div class="studio-field"><label for="nc-prompt">首条消息（可选）</label>` +
       `<div id="nc-attachments" class="composer-attachments nc-attachments" hidden></div>` +
-      `<textarea id="nc-prompt" class="studio-textarea" placeholder="描述你想完成的任务…">${esc(draftPrompt)}</textarea>` +
+      `<textarea id="nc-prompt" class="studio-textarea" placeholder="描述你想完成的任务，输入 / 插入斜杠命令…" aria-autocomplete="list" aria-controls="nc-slash-menu" aria-expanded="false">${esc(draftPrompt)}</textarea>` +
       `<div class="nc-att-bar">` +
       `<button id="nc-btn-attach" class="nc-att-btn" type="button" title="上传图片或文件">` +
       `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 6.8L8.2 12.4A1.9 1.9 0 0 0 10.9 15.1L16.5 9.5A3.6 3.6 0 0 0 11.4 4.4L5.6 10.2A5.3 5.3 0 0 0 13.1 17.7L17.4 13.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
       `<span>添加文件/图片</span></button>` +
+      `<button id="nc-btn-slash" class="nc-att-btn" type="button" title="插入斜杠命令 (/)" aria-label="插入斜杠命令" aria-haspopup="listbox" aria-expanded="false" aria-controls="nc-slash-menu">` +
+      `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3.4" stroke="currentColor" stroke-width="1.45" opacity="0.58"/><path d="M11.7 6.3L8.3 13.7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>` +
+      `<span>斜杠命令</span></button>` +
       `<input id="nc-file-input" class="sr-file-input" type="file" multiple>` +
       `<span class="nc-att-hint">支持点击选择、拖拽或粘贴</span>` +
       `</div></div>` +
@@ -8851,6 +8873,7 @@
     const promptEl = wrap.querySelector('#nc-prompt');
     const attWrap = wrap.querySelector('#nc-attachments');
     const attBtn = wrap.querySelector('#nc-btn-attach');
+    const ncSlashBtn = wrap.querySelector('#nc-btn-slash');
     const fileInp = wrap.querySelector('#nc-file-input');
     const errEl = wrap.querySelector('#nc-err');
     const submitBtn = wrap.querySelector('#nc-submit');
@@ -8967,6 +8990,7 @@
 
     form.onsubmit = async ev => {
       ev.preventDefault();
+      closeNcSlashMenu();
       errEl.textContent = '';
       if (ncAttachments.some(a => a && a.uploading)) {
         errEl.textContent = '附件正在上传中，请稍候';
@@ -8993,6 +9017,9 @@
         const msg = promptEl.value.trim();
         if (msg) {
           payload.text = msg;
+          if (msg.startsWith('/') && !S.slashCommands.length) {
+            await loadSlashCommands({ silent: true, threadId: S.threadId });
+          }
           const sc = matchLeadingSlashCommand(msg);
           if (sc) payload.slashCommand = sc;
         }
@@ -9019,7 +9046,340 @@
       }
     };
 
-    openModal(wrap, { maxWidth: '520px' });
+    const backdrop = openModal(wrap, { maxWidth: '520px' });
+
+    // 新建会话弹窗独立斜杠命令补全菜单（挂在 backdrop 上，避免被 modal-body overflow 裁剪）
+    const ncSlashMenu = document.createElement('div');
+    ncSlashMenu.id = 'nc-slash-menu';
+    ncSlashMenu.className = 'slash-menu nc-slash-menu';
+    ncSlashMenu.setAttribute('role', 'listbox');
+    ncSlashMenu.setAttribute('aria-label', '斜杠命令');
+    ncSlashMenu.hidden = true;
+    if (backdrop) backdrop.appendChild(ncSlashMenu);
+
+    const ncSlash = {
+      open: false,
+      query: '',
+      replaceStart: 0,
+      replaceEnd: 0,
+      items: [],
+      activeIndex: 0,
+      listSig: '',
+    };
+
+    const positionNcSlashMenu = () => {
+      if (!ncSlash.open || !backdrop || !promptEl) return;
+      const rect = promptEl.getBoundingClientRect();
+      const bRect = backdrop.getBoundingClientRect();
+      const viewW = bRect.width || window.innerWidth;
+      const viewH = bRect.height || window.innerHeight;
+      const relTop = rect.top - bRect.top;
+      const relBottom = rect.bottom - bRect.top;
+      const relLeft = rect.left - bRect.left;
+      const pad = 10;
+      const width = Math.min(Math.max(rect.width, 240), Math.max(200, viewW - pad * 2));
+      const left = Math.max(pad, Math.min(relLeft, viewW - width - pad));
+      const spaceAbove = relTop - pad;
+      const spaceBelow = viewH - relBottom - pad;
+
+      ncSlashMenu.style.left = `${Math.round(left)}px`;
+      ncSlashMenu.style.right = 'auto';
+      ncSlashMenu.style.width = `${Math.round(width)}px`;
+
+      if (spaceAbove >= 140 || spaceAbove >= spaceBelow) {
+        ncSlashMenu.style.top = 'auto';
+        ncSlashMenu.style.bottom = `${Math.max(pad, Math.round(viewH - relTop + 6))}px`;
+        ncSlashMenu.style.maxHeight = `${Math.min(300, Math.max(120, Math.round(spaceAbove - 6)))}px`;
+      } else {
+        ncSlashMenu.style.bottom = 'auto';
+        ncSlashMenu.style.top = `${Math.max(pad, Math.round(relBottom + 6))}px`;
+        ncSlashMenu.style.maxHeight = `${Math.min(300, Math.max(120, Math.round(spaceBelow - 6)))}px`;
+      }
+    };
+
+    function closeNcSlashMenu() {
+      ncSlash.open = false;
+      ncSlash.items = [];
+      ncSlash.activeIndex = 0;
+      ncSlash.listSig = '';
+      ncSlashMenu.innerHTML = '';
+      setVisible(ncSlashMenu, false);
+      if (promptEl) {
+        promptEl.setAttribute('aria-expanded', 'false');
+        promptEl.removeAttribute('aria-activedescendant');
+      }
+      if (ncSlashBtn) {
+        ncSlashBtn.setAttribute('aria-expanded', 'false');
+        ncSlashBtn.classList.remove('is-active');
+      }
+    }
+
+    const setNcSlashActive = (index, opts = {}) => {
+      const items = ncSlash.items;
+      if (!items.length) return;
+      const len = items.length;
+      const next = ((index % len) + len) % len;
+      ncSlash.activeIndex = next;
+      const nodes = ncSlashMenu.querySelectorAll('.slash-item');
+      nodes.forEach((node, i) => {
+        const on = i === next;
+        node.classList.toggle('is-active', on);
+        node.setAttribute('aria-selected', String(on));
+        if (on && opts.scroll) {
+          try { node.scrollIntoView({ block: 'nearest' }); } catch {}
+        }
+      });
+      if (promptEl) promptEl.setAttribute('aria-activedescendant', `nc-slash-opt-${next}`);
+    };
+
+    const moveNcSlashActive = delta => {
+      if (!ncSlash.open || !ncSlash.items.length) return;
+      setNcSlashActive(ncSlash.activeIndex + delta, { scroll: true });
+    };
+
+    const renderNcSlashMenu = (opts = {}) => {
+      const items = ncSlash.items;
+      const sig = items.length
+        ? items.map(c => `${c.type}:${c.name}`).join('|')
+        : (S.slashCommandsLoading ? '__loading__' : '__empty__');
+      if (ncSlash.listSig !== sig || ncSlashMenu.hidden) {
+        ncSlash.listSig = sig;
+        if (!items.length) {
+          const msg = S.slashCommandsLoading ? '正在加载斜杠命令…' : '暂无可用斜杠命令';
+          ncSlashMenu.innerHTML = `<div class="slash-menu-empty">${esc(msg)}</div>`;
+        } else {
+          const rows = items.map((cmd, idx) => {
+            const active = idx === ncSlash.activeIndex;
+            const tag = cmd.type === 'mcp' ? 'MCP' : (cmd.type === 'skill' ? 'Skill' : (cmd.type === 'workflow' ? 'Flow' : ''));
+            const tip = `/${cmd.name}${cmd.description ? ` — ${cmd.description}` : ''}`;
+            return `<button type="button" class="slash-item${active ? ' is-active' : ''}" role="option" id="nc-slash-opt-${idx}" aria-selected="${String(active)}" data-slash-idx="${idx}" data-cmd-type="${esc(cmd.type)}" title="${esc(tip)}">` +
+              `<span class="slash-item-ico" aria-hidden="true">${slashIconSvg(cmd.icon, cmd.type)}</span>` +
+              `<span class="slash-item-name">${esc(cmd.name)}</span>` +
+              (cmd.description ? `<span class="slash-item-desc">${esc(cmd.description)}</span>` : '') +
+              (tag ? `<span class="slash-item-tag">${esc(tag)}</span>` : '') +
+              `</button>`;
+          }).join('');
+          ncSlashMenu.innerHTML = `<div class="slash-menu-list">${rows}</div>`;
+          if (!opts.keepScroll) ncSlashMenu.scrollTop = 0;
+        }
+      }
+      setVisible(ncSlashMenu, true);
+      positionNcSlashMenu();
+      if (promptEl) {
+        promptEl.setAttribute('aria-expanded', 'true');
+        if (items.length) promptEl.setAttribute('aria-activedescendant', `nc-slash-opt-${ncSlash.activeIndex}`);
+        else promptEl.removeAttribute('aria-activedescendant');
+      }
+      if (ncSlashBtn) {
+        ncSlashBtn.setAttribute('aria-expanded', 'true');
+        ncSlashBtn.classList.add('is-active');
+      }
+    };
+
+    const updateNcSlashMenu = (opts = {}) => {
+      if (isReadonly() || !S.authed || !promptEl) {
+        if (ncSlash.open) closeNcSlashMenu();
+        return;
+      }
+      const hit = detectSlashToken(promptEl);
+      if (!hit) {
+        if (ncSlash.open) closeNcSlashMenu();
+        return;
+      }
+      if (!S.slashCommandsLoadedAt || (Date.now() - S.slashCommandsLoadedAt) >= SLASH_CMD_TTL_MS) {
+        loadSlashCommands({ silent: true, threadId: S.threadId });
+      }
+      const prevName = (opts.keepActive && ncSlash.items[ncSlash.activeIndex])
+        ? ncSlash.items[ncSlash.activeIndex].name
+        : '';
+      const sameQuery = ncSlash.open && ncSlash.query === hit.query;
+      const filtered = filterSlashCommands(hit.query);
+      if (!filtered.length) {
+        if (hit.query === '' && (S.slashCommandsLoading || opts.showEmpty)) {
+          ncSlash.open = true;
+          ncSlash.query = hit.query;
+          ncSlash.replaceStart = hit.replaceStart;
+          ncSlash.replaceEnd = hit.replaceEnd;
+          ncSlash.items = [];
+          ncSlash.activeIndex = 0;
+          renderNcSlashMenu();
+          return;
+        }
+        if (ncSlash.open) closeNcSlashMenu();
+        return;
+      }
+      ncSlash.open = true;
+      ncSlash.query = hit.query;
+      ncSlash.replaceStart = hit.replaceStart;
+      ncSlash.replaceEnd = hit.replaceEnd;
+      ncSlash.items = filtered;
+      if (sameQuery || opts.keepActive) {
+        const keptIdx = prevName ? filtered.findIndex(c => c.name === prevName) : -1;
+        ncSlash.activeIndex = keptIdx >= 0
+          ? keptIdx
+          : Math.min(ncSlash.activeIndex, filtered.length - 1);
+      } else {
+        ncSlash.activeIndex = 0;
+      }
+      renderNcSlashMenu({ keepScroll: sameQuery || Boolean(opts.keepActive) });
+      if (sameQuery) setNcSlashActive(ncSlash.activeIndex);
+    };
+
+    const selectNcSlash = idx => {
+      const cmd = ncSlash.items[idx];
+      if (!cmd || !promptEl || isReadonly()) {
+        closeNcSlashMenu();
+        return;
+      }
+      const val = String(promptEl.value || '');
+      const start = Math.max(0, Math.min(ncSlash.replaceStart, val.length));
+      const end = Math.max(start, Math.min(ncSlash.replaceEnd, val.length));
+      const before = val.slice(0, start);
+      const after = val.slice(end);
+      const needLead = before.length > 0 && !/\s$/.test(before);
+      const prefix = needLead ? ' ' : '';
+      const insertText = `${prefix}/${cmd.name}${after.startsWith(' ') ? '' : ' '}`;
+      const nextCaret = start + insertText.length;
+      promptEl.value = before + insertText + after;
+      closeNcSlashMenu();
+      try { promptEl.focus({ preventScroll: true }); } catch { try { promptEl.focus(); } catch {} }
+      try { promptEl.setSelectionRange(nextCaret, nextCaret); } catch {}
+    };
+
+    const triggerNcSlashShortcut = () => {
+      if (isReadonly() || !S.authed || !promptEl) return;
+      if (ncSlash.open) {
+        closeNcSlashMenu();
+        try { promptEl.focus({ preventScroll: true }); } catch { try { promptEl.focus(); } catch {} }
+        return;
+      }
+      const val = String(promptEl.value || '');
+      const wasFocused = document.activeElement === promptEl;
+      let start = typeof promptEl.selectionStart === 'number' ? promptEl.selectionStart : val.length;
+      let end = typeof promptEl.selectionEnd === 'number' ? promptEl.selectionEnd : start;
+      if (!wasFocused && val.length > 0 && start === 0 && end === 0) {
+        start = val.length;
+        end = val.length;
+      }
+      try { promptEl.focus({ preventScroll: true }); } catch { try { promptEl.focus(); } catch {} }
+      try { promptEl.setSelectionRange(start, end); } catch {}
+      if (detectSlashToken(promptEl)) {
+        updateNcSlashMenu({ showEmpty: true });
+        return;
+      }
+      const before = val.slice(0, start);
+      const after = val.slice(end);
+      const insert = (!before || /\s$/.test(before)) ? '/' : ' /';
+      const nextCaret = start + insert.length;
+      promptEl.value = before + insert + after;
+      try { promptEl.setSelectionRange(nextCaret, nextCaret); } catch {}
+      updateNcSlashMenu({ showEmpty: true });
+    };
+
+    if (promptEl) {
+      promptEl.addEventListener('input', () => updateNcSlashMenu());
+      promptEl.addEventListener('click', () => updateNcSlashMenu());
+      promptEl.addEventListener('compositionend', () => updateNcSlashMenu());
+      promptEl.addEventListener('keyup', ev => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter'
+          || ev.key === 'Tab' || ev.key === 'Escape' || ev.key === 'Shift'
+          || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta') return;
+        updateNcSlashMenu();
+      });
+      promptEl.addEventListener('keydown', ev => {
+        const composing = Boolean(ev.isComposing || ev.keyCode === 229);
+        if (!ncSlash.open || composing) return;
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeNcSlashMenu();
+          return;
+        }
+        if (ncSlash.items.length > 0) {
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            moveNcSlashActive(1);
+            return;
+          }
+          if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            moveNcSlashActive(-1);
+            return;
+          }
+          if ((ev.key === 'Enter' && !ev.shiftKey) || ev.key === 'Tab') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            selectNcSlash(ncSlash.activeIndex);
+          }
+        }
+      });
+    }
+
+    if (ncSlashBtn) {
+      ncSlashBtn.addEventListener('mousedown', ev => {
+        if (ev.button === 0) ev.preventDefault();
+      });
+      ncSlashBtn.addEventListener('click', () => triggerNcSlashShortcut());
+    }
+
+    ncSlashMenu.addEventListener('mousedown', ev => {
+      if (ev.target.closest('[data-slash-idx]')) ev.preventDefault();
+    });
+    ncSlashMenu.addEventListener('pointermove', ev => {
+      if (ev.pointerType !== 'mouse') return;
+      const item = ev.target.closest('[data-slash-idx]');
+      if (!item) return;
+      const idx = Number(item.dataset.slashIdx);
+      if (Number.isFinite(idx) && idx !== ncSlash.activeIndex) {
+        setNcSlashActive(idx, { scroll: false });
+      }
+    });
+    ncSlashMenu.addEventListener('click', ev => {
+      const item = ev.target.closest('[data-slash-idx]');
+      if (!item) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const idx = Number(item.dataset.slashIdx);
+      if (Number.isFinite(idx)) selectNcSlash(idx);
+    });
+
+    const onNcReposition = () => { if (ncSlash.open) positionNcSlashMenu(); };
+    if (form) form.addEventListener('scroll', onNcReposition, { passive: true });
+    if (backdrop) {
+      backdrop.addEventListener('pointerdown', ev => {
+        if (!ncSlash.open) return;
+        if (ncSlashMenu.contains(ev.target) || (promptEl && promptEl.contains(ev.target)) || (ncSlashBtn && ncSlashBtn.contains(ev.target))) return;
+        closeNcSlashMenu();
+      });
+    }
+    window.addEventListener('resize', onNcReposition);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', onNcReposition);
+      window.visualViewport.addEventListener('scroll', onNcReposition);
+    }
+
+    S.modalSlashRefresh = () => {
+      if (ncSlash.open || (promptEl && document.activeElement === promptEl && detectSlashToken(promptEl))) {
+        updateNcSlashMenu({ keepActive: true });
+      }
+    };
+    S.modalSlashCloseIfOpen = () => {
+      if (!ncSlash.open) return false;
+      closeNcSlashMenu();
+      return true;
+    };
+    wrap.setAttribute('data-modal-cleanup', '1');
+    wrap._cleanupModal = () => {
+      window.removeEventListener('resize', onNcReposition);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', onNcReposition);
+        window.visualViewport.removeEventListener('scroll', onNcReposition);
+      }
+      S.modalSlashRefresh = null;
+      S.modalSlashCloseIfOpen = null;
+    };
+
     setTimeout(() => { try { promptEl.focus(); } catch {} }, 40);
   }
   function syncInspectorTabs() {
@@ -10980,6 +11340,7 @@
       const lb = $('lightbox-root');
       if (lb && lb.children.length) return;
       if ($('modal-root') && $('modal-root').children.length) {
+        if (typeof S.modalSlashCloseIfOpen === 'function' && S.modalSlashCloseIfOpen()) return;
         closeModal();
         return;
       }

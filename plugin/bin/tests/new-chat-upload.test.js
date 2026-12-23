@@ -93,4 +93,38 @@ test('studio-app.js 与 agy-bridge.js 新建对话上传链路接线完整', () 
 
   // 主输入框在 !S.threadId 新建首条消息时直接附带 images/files/textBlocks 调用 /remote/create
   assert.match(appSrc, /if \(!S\.threadId\)[\s\S]{0,600}if \(images\.length\) createBody\.images = images;[\s\S]{0,200}if \(uploadedFiles\.length\) createBody\.files = uploadedFiles;[\s\S]{0,200}apiFetch\(withBase\('\/remote\/create'\), createBody\)/);
+
+  // 新建会话弹窗接入斜杠命令补全浮层、快捷按钮与预加载
+  assert.match(appSrc, /id="nc-btn-slash"/);
+  assert.match(appSrc, /ncSlashMenu\.id = 'nc-slash-menu'/);
+  assert.match(appSrc, /openNewChatModal[\s\S]{0,400}loadSlashCommands\(\{ silent: true, threadId: S\.threadId \}\)/);
+  assert.match(appSrc, /promptEl\.addEventListener\('input', \(\) => updateNcSlashMenu\(\)\)/);
+  assert.match(appSrc, /S\.modalSlashRefresh = \(\) =>/);
+  assert.match(appSrc, /S\.modalSlashCloseIfOpen/);
+});
+
+test('createThread 首条消息携带斜杠命令时按结构化 slashCommand 发送', async () => {
+  const calls = [];
+  const planInfo = { name: 'plan', description: '规划模式', type: 'SLASH_COMMAND_TYPE_SYSTEM' };
+  const cfg = {
+    languageServer: { httpsPort: 1, csrfToken: 'test' },
+    _lsRpc: async (method, body) => {
+      calls.push({ method, body });
+      if (method === 'GetAvailableModels') return { models: {} };
+      if (method === 'GetSlashCommands') return { commands: [planInfo] };
+      if (method === 'ListMcpPrompts') return { prompts: [] };
+      return {};
+    },
+  };
+
+  const r = await createThread(cfg, {
+    model: 'gemini-helium-high',
+    text: '/plan 梳理架构',
+    slashCommand: { name: 'plan', type: 'system' },
+  });
+  assert.ok(r.id);
+  const sendCall = calls.find(c => c.method === 'SendUserCascadeMessage');
+  assert.ok(sendCall, '新建会话首条斜杠命令应触发 SendUserCascadeMessage');
+  assert.deepEqual(sendCall.body.items[0], { item: { slashCommand: { info: planInfo } } });
+  assert.deepEqual(sendCall.body.items[1], { text: ' 梳理架构' });
 });
