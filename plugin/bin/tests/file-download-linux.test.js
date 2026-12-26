@@ -215,6 +215,23 @@ test('photoAttachment & resolveFilesBatchV2 mirror verified tmp images into DATA
     assert.equal(getRes.statusCode, 200);
     assert.equal(getRes.headers['content-type'], 'image/png');
     assert.deepEqual(getRes.bodyBuffer(), tinyPng);
+
+    // 5) Non-image document (.pptx/.pdf) in safe workspace must NOT produce a broken photoAttachment
+    const safePptx = path.join(TMP_DATA, `demo-deck-${process.pid}.pptx`);
+    fs.writeFileSync(safePptx, Buffer.from('504b0304140000000800', 'hex'));
+    try {
+      const pptxAtt = bridge.photoAttachment(
+        '',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'demo-deck.pptx',
+        `file://${safePptx}`,
+        null,
+        'tid-tmp-img',
+      );
+      assert.equal(pptxAtt, null, 'pptx 文档不应被 photoAttachment 包装成图片附件');
+    } finally {
+      try { fs.unlinkSync(safePptx); } catch {}
+    }
   } finally {
     try { fs.unlinkSync(tmpPng); } catch {}
     try { fs.unlinkSync(fakePng); } catch {}

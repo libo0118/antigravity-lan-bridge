@@ -274,3 +274,82 @@ test('listThreadsV2 区分后台命令/定时任务且忽略 daemon，前端包�
   assert.match(css, /\.status-badge\[data-state="background"\]\s*\{/);
   assert.doesNotMatch(css, /var\(--(?:surface|bg-elev|muted|danger)\b/);
 });
+
+test('timeline-v2 与前端滚动贴底: 非图片 pptx viewFile 降级为常规步骤且进入会话异步撑高不误漂移', async () => {
+  const { createTimelineV2 } = require('../timeline-v2');
+  let photoCalled = 0;
+  const trajSteps = [
+    { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: '抽检 PPT' }] } },
+    {
+      type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      viewFile: {
+        absolutePathUri: 'file:///home/libo/work/demo/report.pptx',
+        content: 'Showing pages 14–18.',
+        numBytes: 13151624,
+        mediaData: {
+          mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          inlineData: '',
+          startPage: 14,
+          endPage: 18,
+        },
+      },
+    },
+  ];
+  const engine = createTimelineV2({
+    readProjects: () => [],
+    projectFolder: () => '',
+    projectForPath: () => null,
+    sessionIndex: async () => [],
+    listTrajectories: async () => [{ id: 't-pptx', title: 'PPT', stepCount: trajSteps.length, running: false }],
+    lsRpc: async (_cfg, method) => {
+      if (method === 'GetCascadeTrajectorySteps') return { steps: trajSteps };
+      if (method === 'GetCascadeTrajectory') return { trajectory: { steps: trajSteps }, numTotalSteps: trajSteps.length };
+      return {};
+    },
+    modelTable: async () => ({ default_model: 'gemini-helium-high', models: [] }),
+    baseById: () => null,
+    normalizeWant: () => '',
+    modelBaseOf: () => '',
+    effortOf: () => '',
+    nameOfEnum: () => '',
+    familyOfModel: () => '',
+    ORCH_BY_FAMILY: {},
+    PRESET_TO_MODE: {},
+    readHostDefaultPermissionMode: () => 'full-access',
+    prefsMap: () => ({}),
+    photoAttachment: () => { photoCalled++; return { fullUrl: '/api/sessions/t/files/x', name: 'x' }; },
+    uriToPath: u => String(u || '').replace(/^file:\/\//, ''),
+    shortPath: u => path.basename(String(u || '')),
+    shortTitle: s => String(s || ''),
+    readUri: () => '',
+    prettyJson: v => String(v || ''),
+    cmdPurpose: () => '',
+    humanErrorText: s => String(s || ''),
+    fmtDur: () => '',
+    stepDur: () => 0,
+    toMs: () => Date.now(),
+    textOf: v => String(v || ''),
+    extractAskStepData: () => null,
+    goneMark: () => {},
+    goneHas: () => false,
+    childMeta: async () => ({}),
+    resolveSideQuestionMeta: async () => null,
+    log: () => {},
+  });
+
+  const built = await engine.getThreadV2({}, 't-pptx', { tailSteps: 100, skipSideQuestions: true });
+  assert.equal(photoCalled, 0, 'pptx 的 mediaData 不应调用 photoAttachment');
+  const blocks = built.turns[0].blocks;
+  assert.equal(blocks.some(b => b.type === 'imageView'), false, 'pptx 不应渲染成 imageView 裂图卡片');
+  const wg = blocks.find(b => b.type === 'workGroup');
+  assert.ok(wg && wg.steps.length === 1);
+  assert.equal(wg.steps[0].title, 'report.pptx');
+  assert.match(wg.steps[0].subtitle, /第 14–18 页/);
+  assert.match(wg.steps[0].subtitle, /12\.5 MB/);
+
+  const appJs = fs.readFileSync(APP_JS_PATH, 'utf8');
+  assert.match(appJs, /const userScrolledUp = scrolledUp && \(recentUserInput \|\| continuingUpMomentum\);/);
+  assert.match(appJs, /const mainRo = new ResizeObserver\(onLayoutResize\);/);
+  assert.match(appJs, /if \(touchedTimeline && S\.autoStick && !S\.pendingScrollAnchor && S\.mainWindowClippedTail === 0\)/);
+});

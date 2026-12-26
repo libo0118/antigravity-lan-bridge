@@ -196,6 +196,9 @@
     threadPollTick: 0,
     autoStick: true,
     isAutoScrolling: false,
+    lastMainScrollTop: 0,
+    lastUserScrollInputAt: 0,
+    lastUserScrollUpAt: 0,
     loadingEarlier: false,
     earlierFallbackTimer: null,
     pendingScrollAnchor: null,
@@ -3261,6 +3264,8 @@
     S.tailSteps = cached.tailSteps;
     // 重新进入会话默认展示最新底部消息，避免沿用历史位置造成“进入不是最新”
     S.autoStick = true;
+    S.lastUserScrollInputAt = 0;
+    S.lastUserScrollUpAt = 0;
     S.lastServerSettingsSig = cached.lastServerSettingsSig;
     if (S.thread.model) S.settings.model = S.thread.model;
     if (S.thread.effort !== undefined && S.thread.effort !== null) S.settings.effort = S.thread.effort;
@@ -3276,9 +3281,9 @@
     updateBgTasksBar(S.thread);
     updateLiveStatusBar(S.thread);
     syncComposerState();
-    renderTimeline(S.thread);
     renderHistoryBar(S.thread);
     renderInteractionDock(S.thread);
+    renderTimeline(S.thread);
     if (S.inspectorOpen) renderInspector();
     scrollToBottom(false);
   }
@@ -3333,6 +3338,9 @@
         S.mainWindowClippedTail = 0;
         S.tailSteps = 600;
         S.autoStick = true;
+        S.lastUserScrollInputAt = 0;
+        S.lastUserScrollUpAt = 0;
+        S.lastMainScrollTop = 0;
         S.thread = null;
         S.lastServerSettingsSig = undefined;
         const stream = $('timeline-stream');
@@ -3575,8 +3583,8 @@
       S.mainTurnWindowStart = 0;
     }
     syncThreadHeaderAndControls(thread, isFirstForThread);
-    renderTimeline(thread);
     renderHistoryBar(thread);
+    renderTimeline(thread);
     syncThreadInspectorAndSidebar(thread);
 
     if (wasLoadingEarlier) {
@@ -3892,15 +3900,18 @@
         if (S.isAutoScrolling && S.autoStick && scroller.isConnected) {
           scroller.scrollTop = scroller.scrollHeight;
         }
+        S.lastMainScrollTop = scroller.scrollTop;
         S.isAutoScrolling = false;
         syncScrollUi();
       }, 360);
     } else {
       scroller.scrollTop = scroller.scrollHeight;
+      S.lastMainScrollTop = scroller.scrollTop;
       requestAnimationFrame(() => {
         if (S.isAutoScrolling && S.autoStick && scroller.isConnected) {
           scroller.scrollTop = scroller.scrollHeight;
         }
+        S.lastMainScrollTop = scroller.scrollTop;
         S.isAutoScrolling = false;
         syncScrollUi();
       });
@@ -4218,6 +4229,8 @@
         const res = await apiFetch(withBase('/api/v2/files/resolve'), { threadId: tid, paths: batch });
         if (S.threadId !== tid) return;
         const map = (res && res.results) || {};
+        let touchedTimeline = false;
+        const streamEl = $('timeline-stream');
         for (const p of batch) {
           S.resolvingPaths.delete(p);
           const entry = map[p] || { ok: false, missing: true, unavailableReason: '文件不可用' };
@@ -4226,9 +4239,15 @@
           S.resolvingNodes.delete(p);
           if (bucket) {
             bucket.forEach(el => {
-              if (el && el.isConnected) applyResolvedToElement(el, entry, p);
+              if (el && el.isConnected) {
+                if (streamEl && streamEl.contains(el)) touchedTimeline = true;
+                applyResolvedToElement(el, entry, p);
+              }
             });
           }
+        }
+        if (touchedTimeline && S.autoStick && !S.pendingScrollAnchor && S.mainWindowClippedTail === 0) {
+          scrollToBottom(false);
         }
       } catch {
         batch.forEach(p => {
@@ -10693,22 +10712,73 @@
     const scroller = $('main-scroll');
     if (scroller) {
       let scrollRaf = 0;
-      const onUserScrollIntent = () => cancelMainAutoScrollProtect();
-      scroller.addEventListener('touchstart', onUserScrollIntent, { passive: true });
-      scroller.addEventListener('wheel', onUserScrollIntent, { passive: true });
-      scroller.addEventListener('pointerdown', onUserScrollIntent, { passive: true });
+      const markUserScrollInput = () => {
+        S.lastUserScrollInputAt = Date.now();
+        cancelMainAutoScrollProtect();
+      };
+      scroller.addEventListener('touchstart', markUserScrollInput, { passive: true });
+      scroller.addEventListener('touchmove', () => { S.lastUserScrollInputAt = Date.now(); }, { passive: true });
+      scroller.addEventListener('touchend', () => { S.lastUserScrollInputAt = Date.now(); }, { passive: true });
+      scroller.addEventListener('wheel', markUserScrollInput, { passive: true });
+      scroller.addEventListener('pointerdown', markUserScrollInput, { passive: true });
+      window.addEventListener('keydown', ev => {
+        if (ev.key !== 'PageUp' && ev.key !== 'ArrowUp' && ev.key !== 'Home') return;
+        const tag = ev.target && ev.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (ev.target && ev.target.isContentEditable)) return;
+        S.lastUserScrollInputAt = Date.now();
+      });
       scroller.addEventListener('scroll', () => {
-        if (S.isAutoScrolling || scrollRaf) return;
+        if (S.isAutoScrolling) {
+          S.lastMainScrollTop = scroller.scrollTop;
+          return;
+        }
+        if (scrollRaf) return;
         scrollRaf = requestAnimationFrame(() => {
           scrollRaf = 0;
-          if (S.isAutoScrolling) return;
+          if (S.isAutoScrolling) {
+            S.lastMainScrollTop = scroller.scrollTop;
+            return;
+          }
+          const curTop = scroller.scrollTop;
           const sh = scroller.scrollHeight;
           const ch = scroller.clientHeight;
-          const dist = sh - scroller.scrollTop - ch;
-          S.autoStick = dist < Math.max(SCROLL_STICK_PX, 100);
+          const dist = sh - curTop - ch;
+          const stickThresh = Math.max(SCROLL_STICK_PX, 100);
+          const now = Date.now();
+          const scrolledUp = curTop < (S.lastMainScrollTop - 4);
+          const recentUserInput = (now - (S.lastUserScrollInputAt || 0)) < 900;
+          const continuingUpMomentum = (now - (S.lastUserScrollUpAt || 0)) < 450;
+          const userScrolledUp = scrolledUp && (recentUserInput || continuingUpMomentum);
+          if (userScrolledUp) S.lastUserScrollUpAt = now;
+          S.lastMainScrollTop = curTop;
+
+          if (S.autoStick) {
+            if (dist >= stickThresh) {
+              if (userScrolledUp) {
+                S.autoStick = false;
+              } else if (!S.pendingScrollAnchor && S.mainWindowClippedTail === 0) {
+                scrollToBottom(false);
+                return;
+              }
+            }
+          } else if (dist < stickThresh) {
+            S.autoStick = true;
+          }
           syncScrollUi({ sh, ch, dist });
         });
       }, { passive: true });
+
+      const streamEl = $('timeline-stream');
+      if (typeof ResizeObserver === 'function') {
+        const onLayoutResize = () => {
+          if (!S.autoStick || S.pendingScrollAnchor || S.mainWindowClippedTail > 0) return;
+          const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+          if (dist > 2) scrollToBottom(false);
+        };
+        const mainRo = new ResizeObserver(onLayoutResize);
+        mainRo.observe(scroller);
+        if (streamEl) mainRo.observe(streamEl);
+      }
     }
     if ($('jump-bottom')) {
       $('jump-bottom').addEventListener('click', () => {

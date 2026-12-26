@@ -793,13 +793,49 @@ function createTimelineV2(deps) {
     };
   }
 
+  function formatStepBytes(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v <= 0) return '';
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+    return `${v} B`;
+  }
+
+  function formatMediaWindowSubtitle(md) {
+    if (!md || typeof md !== 'object') return '';
+    const sp = md.startPage != null && Number.isFinite(Number(md.startPage)) ? Number(md.startPage) : null;
+    const ep = md.endPage != null && Number.isFinite(Number(md.endPage)) ? Number(md.endPage) : null;
+    if (sp != null && ep != null) {
+      return sp === ep ? `第 ${sp} 页` : `第 ${sp}–${ep} 页`;
+    }
+    if (sp != null) return `第 ${sp} 页起`;
+    if (ep != null) return `至第 ${ep} 页`;
+    const fmtMs = ms => {
+      const sec = Math.max(0, Math.round(Number(ms) / 1000));
+      const m = Math.floor(sec / 60), s = sec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    };
+    const st = md.startTime != null && Number.isFinite(Number(md.startTime)) ? Number(md.startTime) : null;
+    const et = md.endTime != null && Number.isFinite(Number(md.endTime)) ? Number(md.endTime) : null;
+    if (st != null && et != null) return `${fmtMs(st)}–${fmtMs(et)}`;
+    return '';
+  }
+
   function parseViewFileV2(step, stepIndex, threadId, at, completedAt, dur) {
     const v = step.viewFile || {};
     const absPath = uriToPath(v.absolutePathUri) || String(v.absolutePathUri || '');
     const label = path.basename(absPath) || shortPath(v.absolutePathUri) || '文件';
     const ext = path.extname(label).replace(/^\./, '').toLowerCase() || '';
-    if (v.mediaData) {
-      const att = normalizeAttV2(photoAttachment(v.mediaData.inlineData, v.mediaData.mimeType, label, v.absolutePathUri, null, threadId));
+    const md = v.mediaData && typeof v.mediaData === 'object' ? v.mediaData : null;
+    const mediaMime = String((md && md.mimeType) || '').trim().toLowerCase();
+    const isImageMedia = Boolean(
+      md && (
+        mediaMime.startsWith('image/')
+        || (!mediaMime && (Boolean(md.inlineData) || /^(png|jpe?g|webp|gif|bmp|svg|avif|ico)$/i.test(ext)))
+      )
+    );
+    if (isImageMedia) {
+      const att = normalizeAttV2(photoAttachment(md.inlineData, md.mimeType, label, v.absolutePathUri, null, threadId));
       if (att) {
         return [{
           kind: 'block',
@@ -820,7 +856,13 @@ function createTimelineV2(deps) {
     } else if (Number(v.numLines) > 0) {
       lineRange = `#L1-${Number(v.numLines)}`;
     }
-    const subtitle = [v.numLines ? `${v.numLines} 行` : '', v.numBytes ? `${v.numBytes} B` : ''].filter(Boolean).join(' · ');
+    const mediaWin = formatMediaWindowSubtitle(md);
+    const bytesVal = v.numBytes || (md && md.intrinsicMetadata && md.intrinsicMetadata.sizeBytes) || 0;
+    const subtitle = [
+      mediaWin,
+      v.numLines ? `${v.numLines} 行` : '',
+      formatStepBytes(bytesVal),
+    ].filter(Boolean).join(' · ');
     return [{
       kind: 'step',
       item: makeStepItem({

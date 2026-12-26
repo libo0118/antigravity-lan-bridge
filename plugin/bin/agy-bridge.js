@@ -3264,6 +3264,12 @@ function storeMedia(b64, mime) {
   if (!fs.existsSync(abs)) fs.writeFileSync(abs, Buffer.from(b64, 'base64'));
   return { abs, mime: realMime };
 }
+function isSvgFileHead(diskPath, head) {
+  if (!diskPath || path.extname(diskPath).toLowerCase() !== '.svg') return false;
+  if (!head || !head.length) return false;
+  const txt = head.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  return /^<(?:svg|\?xml)\b/i.test(txt);
+}
 function photoAttachment(inlineData, mime, name, uri, thumb, threadId) {
   let fullB64 = '';
   if (typeof inlineData === 'string') fullB64 = inlineData.trim();
@@ -3287,6 +3293,13 @@ function photoAttachment(inlineData, mime, name, uri, thumb, threadId) {
   let size = 0;
   const INLINE_CAP = 4 * 1024;
   if (fullB64) {
+    const inlineMagic = sniffImageMagicMime(fullB64);
+    const nonImgExplicit = Boolean(mime && !/^image\//i.test(String(mime).trim()));
+    if (!inlineMagic && nonImgExplicit) {
+      fullB64 = '';
+    }
+  }
+  if (fullB64) {
     fullMime = detectImageMime(fullB64, mime);
     size = Math.floor(fullB64.length * 0.75);
     if (size > INLINE_CAP && threadId) {
@@ -3299,36 +3312,38 @@ function photoAttachment(inlineData, mime, name, uri, thumb, threadId) {
     }
     if (!fullUrl && size <= 220 * 1024) fullUrl = `data:${fullMime};base64,${fullB64}`;
   } else if (diskPath) {
-    const head = readFileHead(diskPath, 16);
-    const magicMime = sniffImageMagicMime(head);
-    fullMime = magicMime || FILE_MIME[path.extname(diskPath).toLowerCase()] || mime || 'image/png';
-    size = diskSize;
-    if (threadId) {
-      let servePath = diskPath;
-      try {
-        const cfgNow = loadConfig();
-        if (!sec.isSafeServePath(diskPath, cfgNow, collectFileRoots())) {
-          if (magicMime && !sec.isBlockedSensitivePath(diskPath, cfgNow, { dataDir: DATA })) {
-            const mirrored = storeMediaFile(diskPath, magicMime);
-            if (mirrored) {
-              servePath = mirrored.abs;
-              fullMime = mirrored.mime;
+    const head = readFileHead(diskPath, 64);
+    const magicMime = sniffImageMagicMime(head) || (isSvgFileHead(diskPath, head) ? 'image/svg+xml' : '');
+    if (magicMime) {
+      fullMime = magicMime;
+      size = diskSize;
+      if (threadId) {
+        let servePath = diskPath;
+        try {
+          const cfgNow = loadConfig();
+          if (!sec.isSafeServePath(diskPath, cfgNow, collectFileRoots())) {
+            if (sniffImageMagicMime(head) && !sec.isBlockedSensitivePath(diskPath, cfgNow, { dataDir: DATA })) {
+              const mirrored = storeMediaFile(diskPath, magicMime);
+              if (mirrored) {
+                servePath = mirrored.abs;
+                fullMime = mirrored.mime;
+              } else {
+                servePath = '';
+              }
             } else {
               servePath = '';
             }
-          } else {
-            servePath = '';
           }
+        } catch {
+          servePath = '';
         }
-      } catch {
-        servePath = '';
+        if (servePath) {
+          const h = rememberFile(servePath);
+          fullUrl = `/api/sessions/${threadId}/files/${h}`;
+        }
+      } else if (diskSize > 0 && diskSize <= 220 * 1024) {
+        try { fullUrl = `data:${fullMime};base64,${fs.readFileSync(diskPath).toString('base64')}`; } catch {}
       }
-      if (servePath) {
-        const h = rememberFile(servePath);
-        fullUrl = `/api/sessions/${threadId}/files/${h}`;
-      }
-    } else if (diskSize > 0 && diskSize <= 220 * 1024) {
-      try { fullUrl = `data:${fullMime};base64,${fs.readFileSync(diskPath).toString('base64')}`; } catch {}
     }
   }
 

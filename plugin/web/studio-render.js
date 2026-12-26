@@ -1705,13 +1705,22 @@
           : '<div class="file-missing-note">' + ICONS.image + '<span>图片文件不可访问或已清理</span></div>') +
       '</div>';
 
+    const imgEl = card.querySelector('img');
+    const lbBtn = card.querySelector('[data-act="lightbox"]');
+    if (imgEl) {
+      imgEl.addEventListener('error', () => {
+        const body = card.querySelector('.imageview-body');
+        if (body) {
+          body.innerHTML = '<div class="file-missing-note">' + ICONS.image + '<span>图片加载失败或文件不可预览</span></div>';
+        }
+        if (lbBtn) lbBtn.remove();
+      }, { once: true });
+    }
     if (full) {
       const open = () => {
         const fn = (ctx && ctx.onOpenLightbox) || openLightbox;
         fn([{ fullUrl: full, thumbUrl: thumb, name: label }], 0);
       };
-      const imgEl = card.querySelector('img');
-      const lbBtn = card.querySelector('[data-act="lightbox"]');
       if (imgEl) imgEl.addEventListener('click', open);
       if (lbBtn) lbBtn.addEventListener('click', open);
     }
