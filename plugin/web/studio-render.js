@@ -636,6 +636,9 @@
       return stash(escapeHtml(label));
     });
 
+    // 3.5 Safe inline HTML line breaks (<br>, <br/>, <br />) — 仅放行无属性换行标签，其余 HTML 全部转义
+    s = s.replace(/<br\s*\/?>/gi, () => stash('<br>'));
+
     // 4. Escape remaining raw HTML completely
     s = escapeHtml(s);
 
@@ -644,7 +647,7 @@
     s = s.replace(/\*\*([^\s*][\s\S]*?[^\s*]|[^\s*])\*\*/g, '<strong>$1</strong>');
     s = s.replace(/~~([^\s~][\s\S]*?[^\s~]|[^\s~])~~/g, '<del>$1</del>');
     s = s.replace(/(^|[^\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>"')]+)/g, '$1<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    s = s.replace(/(^|[\s(\x00])(https?:\/\/[^\s<>"')\x00]+)/g, '$1<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
 
     // 6. Restore protected tokens
     return s.replace(/\x00T(\d+)\x00/g, (_, idx) => tokens[Number(idx)] || '');

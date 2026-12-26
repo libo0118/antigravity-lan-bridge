@@ -266,3 +266,23 @@ test('studio-render.js: 渲染 Antigravity carousel 轮播图并兼容图片标�
   assert.match(html, /class="md-img-caption">02 · 防护与传感器 \[PASS 9\.2\/10\]（3D 视图）</);
   assert.match(html, /class="md-img-caption">08 · 点动操控（清零 28 处 \[\?\]）</);
 });
+
+test('studio-render.js: 表格与正文中 <br>/<br/> 正常换行，同时保留行内代码与防护 XSS', () => {
+  const SR = loadStudioRender();
+  const md = [
+    '| 步骤 / 工单 | 仓库 & SHA |',
+    '| --- | --- |',
+    '| **Wave 1** · `AGV-502` <br>agv502-farview | `workspace` <br /> `8652fb00` |',
+    '| 说明 `<br>` 原样保留 | 链接 https://example.com<br>https://example.org<BR/>下一行 |',
+    '| XSS <br onclick="alert(1)"> | <script>alert(1)</script> |',
+  ].join('\n');
+
+  const html = SR.renderMarkdown(md);
+  assert.match(html, /<strong>Wave 1<\/strong> · <code class="md-inline-code">AGV-502<\/code> <br>agv502-farview/);
+  assert.match(html, /<code class="md-inline-code">workspace<\/code> <br> <code class="md-inline-code">8652fb00<\/code>/);
+  assert.match(html, /<code class="md-inline-code">&lt;br&gt;<\/code> 原样保留/);
+  assert.match(html, /href="https:\/\/example\.com"[^>]*>https:\/\/example\.com<\/a><br><a class="md-link" href="https:\/\/example\.org"[^>]*>https:\/\/example\.org<\/a><br>下一行/);
+  assert.doesNotMatch(html, /<br\s+onclick=/i, '带属性的 <br> 必须转义');
+  assert.match(html, /&lt;br onclick=&quot;alert\(1\)&quot;&gt;/);
+  assert.doesNotMatch(html, /<script>/i, '其他 HTML 标签必须保持转义');
+});
